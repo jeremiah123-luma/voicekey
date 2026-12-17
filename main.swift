@@ -950,6 +950,14 @@ func inputDevices() -> [InputDevice] {
     }
 }
 
+/// The Mac's current input (what "Automatic" uses), so a message can name it.
+func systemInputDevice() -> InputDevice? {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var id = AudioDeviceID(0); var n = UInt32(MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &n, &id) == noErr else { return nil }
+    return inputDevices().first { $0.id == id }
+}
+
 /// The microphone. Off until `start`; `stop` releases it so the orange dot goes away.
 final class Mic {
     private var engine: AVAudioEngine?
@@ -1059,7 +1067,8 @@ final class Chat: ObservableObject {
     let meter = Meter()
     func trim() { if msgs.count > 60 { msgs.removeFirst(msgs.count - 60) } }
     /// The typing box shows when the pointer is on the card, or it is in use. Never while the microphone is on.
-    var boxShown: Bool { !listening && (hover || typing || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+    /// Only while the pointer is on the card (or the keyboard is in the box). A draft is kept, out of sight, until then.
+    var boxShown: Bool { !listening && (hover || typing) }
 }
 
 /// The microphone level. Kept apart from Chat so ten updates a second redraw only the wave, not the whole thread.
@@ -1201,6 +1210,27 @@ struct CardSurface: ViewModifier {
     }
 }
 
+/// How the typing box arrives: it rises out of the card's bottom edge, out of focus and slightly narrow, and settles
+/// sharp and full width. It leaves the same way, a little faster.
+struct BoxReveal: ViewModifier {
+    var p: CGFloat          // 0 = not there yet, 1 = settled
+    var hiddenAtStart: Bool { p == 0 }
+    var plainAtEnd: Bool { p == 1 }
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(x: 0.9 + 0.1 * p, y: 0.6 + 0.4 * p, anchor: .bottom)
+            .offset(y: (1 - p) * 10)
+            .blur(radius: (1 - p) * 6)
+            .opacity(Double(p))
+    }
+}
+extension AnyTransition {
+    static var boxReveal: AnyTransition {
+        .asymmetric(insertion: .modifier(active: BoxReveal(p: 0), identity: BoxReveal(p: 1)).animation(.spring(response: 0.42, dampingFraction: 0.78)),
+                    removal: .modifier(active: BoxReveal(p: 0), identity: BoxReveal(p: 1)).animation(.easeIn(duration: 0.16)))
+    }
+}
+
 /// A light that travels once around the edge of the card when words are sent.
 struct SendGlow: View {
     var pulse: Int
@@ -1320,18 +1350,30 @@ struct ThreadView: View {
             .font(tf(13.5)).padding(.vertical, 4)
             Button(action: submit) {
                 Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 24, height: 24).background(Color.accentColor.opacity(ready ? 1 : 0.3), in: Circle())
+                    .frame(width: 24, height: 24)
+                    .background(Color.accentColor.opacity(ready ? 1 : 0.28), in: Circle())
+                    .scaleEffect(ready ? 1 : 0.82).shadow(color: Color.accentColor.opacity(ready ? 0.45 : 0), radius: 6, y: 1)
             }
             .buttonStyle(.plain).disabled(!ready).help("Send (Return)").accessibilityLabel("Send")
+            .animation(.spring(response: 0.28, dampingFraction: 0.6), value: ready)
         }
         .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
-        .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.accentColor.opacity(chat.typing ? 0.6 : 0), lineWidth: 1))
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            ZStack {
+                shape.fill(Color.primary.opacity(chat.typing ? 0.11 : 0.075))
+                // a thin light along the top edge, like the card's own glass
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.02)], startPoint: .top, endPoint: .bottom), lineWidth: 0.6)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.accentColor.opacity(chat.typing ? 0.55 : 0), lineWidth: 1))
+        .shadow(color: Color.accentColor.opacity(chat.typing ? 0.25 : 0), radius: 8)
+        .animation(.easeOut(duration: 0.2), value: chat.typing)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chat.boxFrame = $0 }
         .onChange(of: chat.focusRequest) { _, _ in boxFocused = true }
         .onAppear { if chat.typing { boxFocused = true } }
         .onChange(of: chat.typing) { _, on in if !on { boxFocused = false } }
-        .transition(.asymmetric(insertion: .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity), removal: .opacity))
+        .transition(.boxReveal)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1371,7 +1413,7 @@ struct ThreadView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: chat.working)
         .animation(.easeOut(duration: 0.2), value: chat.listening)
         .animation(.easeOut(duration: 0.2), value: chat.note)
-        .animation(.easeOut(duration: 0.18), value: chat.boxShown)
+        .animation(.spring(response: 0.42, dampingFraction: 0.82), value: chat.boxShown)      // the card grows to make room as the box rises
         .animation(.easeOut(duration: 0.15), value: chat.hover)
         .animation(.easeOut(duration: 0.18), value: chat.atBottom)
         .animation(.easeOut(duration: 0.18), value: chat.atTop)
@@ -2521,14 +2563,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             // healthy = audio is arriving and it is not pure digital silence. Anything else (AirPods that gave nothing at all,
             // or sent exact silence) switches to the Mac's own microphone.
             guard let self, let l, self.listen === l, self.listening, !(l.buffers >= 3 && l.top >= 0.00002) else { return }
-            guard self.mic.device?.builtIn != true, let builtIn = inputDevices().first(where: { $0.builtIn }) else {
+            guard (self.mic.device ?? systemInputDevice())?.builtIn != true, let builtIn = inputDevices().first(where: { $0.builtIn }) else {
                 self.hud.note("The microphone is sending no sound at all. Check System Settings → Sound → Input.", hideAfter: 8); return
             }
             vlog("mic gave no usable sound (\(l.buffers) buffers), switching to \(builtIn.name)")
+            let was = (self.mic.device ?? systemInputDevice())?.name ?? "That mic"      // named before the switch: afterwards the device is the Mac's own
             do {
                 l.resetLevels(); try self.mic.start(into: l, device: builtIn)
                 self.silentUntil = Date().addingTimeInterval(900)
-                self.hud.note("\(self.mic.device?.name ?? "That mic") gave no sound, so I'm using the \(builtIn.name). Go ahead.", hideAfter: 5)
+                self.hud.note("\(was) gave no sound, so I'm using the \(builtIn.name). Go ahead.", hideAfter: 5)
                 self.watchForSilence(l)      // and look again: if the Mac's own mic is silent too, say so
             } catch {
                 vlog("fallback mic failed: \(error.localizedDescription)")
@@ -2608,7 +2651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
                 if rest.isEmpty {
                     if !self.awaiting { self.talkingToID = nil }
                     self.hud.chat.msgs.removeAll { $0.state == .live }
-                    if already == 0 { self.hud.header("VOICEKEY", .secondary); self.hud.note(l.buffers < 3 ? "No sound reached VoiceKey from \(self.mic.device?.name ?? "the mic"). Pick another mic in the menu bar menu." : "I didn't catch any words. Tap \(hotkeyLabel), wait for red, then talk.", hideAfter: 7) }
+                    if already == 0, self.sentAt < self.listenStartedAt { self.hud.header("VOICEKEY", .secondary); self.hud.note(l.buffers < 3 ? "No sound reached VoiceKey from \(self.mic.device?.name ?? "the mic"). Pick another mic in the menu bar menu." : "I didn't catch any words. Tap \(hotkeyLabel), wait for red, then talk.", hideAfter: 7) }
                     else { self.hud.header((self.target?.name ?? "VoiceKey").uppercased(), self.awaiting ? .green : .secondary); self.hud.show(hideAfter: self.awaiting ? 180 : 4) }
                     return
                 }
@@ -2942,7 +2985,8 @@ func selfTest() -> Int32 {
         c.hover = true; check("box: shown on hover", c.boxShown)
         c.listening = true; check("box: never while listening", !c.boxShown)
         c.hover = false; c.draft = "half a thought"; check("box: hidden while listening even with a draft", !c.boxShown)
-        c.listening = false; check("box: a draft keeps it there afterwards", c.boxShown)
+        c.listening = false; check("box: a draft alone does not bring it up", !c.boxShown)
+        c.hover = true; check("box: the pointer brings it back with the draft", c.boxShown && c.draft == "half a thought"); c.hover = false
         c.draft = ""; c.typing = true; check("box: stays while it has the keyboard", c.boxShown)
     }
     // where the card may sit
@@ -3101,6 +3145,7 @@ func selfTest() -> Int32 {
     check("typed: 4,000 characters is fine", typedRefusal(String(repeating: "a", count: 4000)) == nil)
     check("typed: what passes is sent exactly as typed", ["Explain Python classes.", "why is ~/.zshrc broken?", "2 + 2", "\"quoted\" words"].allSatisfy { typedRefusal($0) == nil && sanitize($0) == $0 })
     check("box: a draft of only spaces does not hold the box open", { let c = Chat(); c.draft = "   \n"; return !c.boxShown }())
+    check("reveal: the box's motion starts hidden and ends plain", BoxReveal(p: 0).hiddenAtStart && BoxReveal(p: 1).plainAtEnd)
     check("hotkey: the default is a usable shortcut on this keyboard", validHotKey(code: defaultHotKeyCode, mods: optionKey))
     check("asking: normal prompt is fine", !tabIsAsking("● Done. It is live.\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"))
     check("asking: old question scrolled away", !tabIsAsking("Esc to cancel\n" + String(repeating: "line\n", count: 30) + "❯ "))
