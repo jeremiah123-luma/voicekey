@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 MODE="${1:-build}"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Info.plist)
-SIGN="-"; [ -f .sign-identity ] && SIGN="$(cat .sign-identity)"
+SIGN="-"; [ -f .sign-identity ] && [ "$MODE" != "release" ] && SIGN="$(cat .sign-identity)"   # releases are always ad-hoc
 TMP=$(mktemp -d)
 
 echo "Compiling VoiceKey ${VERSION}…"
