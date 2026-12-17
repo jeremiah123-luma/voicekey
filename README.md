@@ -38,6 +38,15 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 
 ## Install
 
+With Homebrew:
+
+```sh
+brew trust jeremiah123-luma/tap
+brew install --cask jeremiah123-luma/tap/voicekey
+```
+
+Then do step 3 below the first time you open it. Or by hand:
+
 1. Download `VoiceKey-x.y.z-macOS.zip` from [Releases](../../releases/latest) and unzip it.
 2. Drag **VoiceKey.app** into **Applications**.
 3. Open it. This build isn't notarized by Apple yet, so the first time macOS will refuse. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**. (Or run `xattr -dr com.apple.quarantine /Applications/VoiceKey.app` once.)
