@@ -221,7 +221,7 @@ func sanitize(_ raw: String) -> String {
 
 func appleScriptString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
 
-enum Delivery: Equatable { case sent, paused, asking, midStep, noTab, notAllowed, noBridge, ambiguous, gone, failed(String) }
+enum Delivery: Equatable { case sent, paused, asking, inCommand, midStep, noTab, notAllowed, noBridge, ambiguous, gone, failed(String) }
 
 /// True when the bottom of a Claude tab shows a question with choices (a permission prompt, a picker).
 /// Typing there would not be a message: Return would pick whatever choice is highlighted.
@@ -233,7 +233,9 @@ func tabIsAsking(_ contents: String) -> Bool {
     if dividers.count >= 2 {
         let top = dividers[dividers.count - 2], bottom = dividers[dividers.count - 1]
         let first = top + 1 < bottom ? last[top + 1].trimmingCharacters(in: .whitespaces) : ""
-        if first.hasPrefix("❯"), first.range(of: "^❯\\s*\\d+\\.\\s", options: .regularExpression) == nil { last = Array(last[top...]) }
+        // What is inside the box is the person's own words (they may say "(y/n)" or "esc to cancel"): only what is
+        // drawn under the box can still be a question.
+        if first.hasPrefix("❯"), first.range(of: "^❯\\s*\\d+\\.\\s", options: .regularExpression) == nil { last = Array(last[bottom...]) }
     }
     let tail = last.joined(separator: "\n")
     let low = tail.lowercased()
@@ -241,6 +243,19 @@ func tabIsAsking(_ contents: String) -> Bool {
     let lines = tail.split(separator: "\n").map(String.init)
     guard let i = lines.lastIndex(where: { $0.range(of: "^\\s*❯\\s*\\d+\\.\\s", options: .regularExpression) != nil }) else { return false }
     return lines.indices.contains { $0 != i && abs($0 - i) <= 6 && lines[$0].range(of: "^\\s*\\d+\\.\\s", options: .regularExpression) != nil }
+}
+
+/// True when Claude's prompt box is in shell mode ("!" in place of "❯") or already starts with "/". Words typed after
+/// that would run as a shell command or as a slash command's arguments, not arrive as a message.
+func promptHoldsCommand(_ contents: String) -> Bool {
+    let last = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).map { $0.trimmingCharacters(in: .whitespaces) }
+    let dividers = last.indices.filter { last[$0].hasPrefix("──") }
+    guard dividers.count >= 2 else { return false }
+    let top = dividers[dividers.count - 2], bottom = dividers[dividers.count - 1]
+    guard top + 1 < bottom else { return false }
+    let first = last[top + 1]
+    if first.hasPrefix("!") { return true }
+    return first.hasPrefix("❯") && first.dropFirst().trimmingCharacters(in: .whitespaces).hasPrefix("/")
 }
 
 /// True for what a stray tap or a cough turns into: nothing but filler sounds or a lone letter. Sending it would only
@@ -265,8 +280,12 @@ func notSafeNow(_ s: CSession) -> Delivery? {
 /// so say so and leave the words in the box.
 func typedRefusal(_ raw: String) -> String? {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.hasPrefix("/") { return "Slash commands like \(text.split(separator: " ").first.map(String.init) ?? "/clear") only work typed in the terminal itself. VoiceKey sends messages, not commands." }
+    let first = text.split(separator: " ").first.map(String.init) ?? ""
+    if first.range(of: "^/[A-Za-z][A-Za-z0-9_:-]*$", options: .regularExpression) != nil { return "Slash commands like \(first) only work typed in the terminal itself. VoiceKey sends messages, not commands." }
     if text.hasPrefix("!") { return "A line starting with ! runs a shell command, so VoiceKey won't send it. Type it in the terminal itself." }
+    // anything else sanitize would strip from the front: say so, never send a changed message
+    if let c = text.unicodeScalars.first, "/#@&$\\-~`|;<>".unicodeScalars.contains(c) { return "A message can't start with \(c) here, because Claude Code reads a leading symbol as a command. Put a word in front of it." }
+    if text.count > 4000 { return "That is \(text.count) characters, and VoiceKey sends up to 4,000. Shorten it, or paste it in the terminal." }
     if sanitize(text).isEmpty { return "There is nothing in that to send as a message." }
     return nil
 }
@@ -286,7 +305,8 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     case .other: return .noTab
     }
     // not allowed yet (or macOS is still showing its question): say so now instead of waiting behind the dialog
-    let perm = automationPermission("com.apple.Terminal", ask: false)
+    var perm = automationPermission("com.apple.Terminal", ask: false)
+    if perm == -1744 { perm = automationPermission("com.apple.Terminal", ask: true) }      // never asked: macOS asks now
     if perm == -1743 || perm == -1744 { return .notAllowed }
     // look at the bottom of the tab first. A slow or failed read never blocks sending (it is logged); a visible question does.
     let readSrc = """
@@ -314,6 +334,7 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     let shownTail = NSAppleScript(source: readSrc)?.executeAndReturnError(&readErr).stringValue
     vlog("read tab tail: \(Int(Date().timeIntervalSince(t0) * 1000)) ms\(readErr == nil ? "" : " (failed, sending anyway)")")
     if let shownTail, shownTail != "notab", tabIsAsking(shownTail) { return .asking }
+    if let shownTail, shownTail != "notab", promptHoldsCommand(shownTail) { return .inCommand }
     if readErr != nil, transcriptMidStep(s.id) { return .midStep }      // couldn't see the screen: don't type into a step that may be asking
     if let no = notSafeNow(s) { return no }
     let src = """
@@ -471,7 +492,9 @@ func deliverITerm(_ text: String, to s: CSession) -> Delivery {
     var perm = automationPermission("com.googlecode.iterm2", ask: false)
     if perm == -1744 { perm = automationPermission("com.googlecode.iterm2", ask: true) }      // first time: macOS asks
     if perm == -1743 { return .notAllowed }
-    if let tail = itermTail(s.tty), tabIsAsking(tail) { return .asking }
+    let before = itermTail(s.tty)
+    if let before, tabIsAsking(before) { return .asking }
+    if let before, promptHoldsCommand(before) { return .inCommand }
     if let no = notSafeNow(s) { return no }
     let (r, code) = runAppleScript(itermScript(s.tty, "write text \(appleScriptString(text)) newline no"))
     if code != 0 { return scriptFailure(code, "iTerm2") }
@@ -1020,6 +1043,7 @@ final class Chat: ObservableObject {
     @Published var draft = ""              // what has been typed into the box and not sent yet
     @Published var typing = false          // the typing box has the keyboard
     @Published var canType = true          // false when no session can take a message
+    @Published var toName = ""             // the session a typed message goes to
     @Published var focusRequest = 0        // bumped to put the keyboard into the typing box
     @Published var jumpRequest = 0         // bumped to scroll back down to the newest message
     @Published var atBottom = true         // the thread is scrolled all the way down (new messages follow only then)
@@ -1035,7 +1059,7 @@ final class Chat: ObservableObject {
     let meter = Meter()
     func trim() { if msgs.count > 60 { msgs.removeFirst(msgs.count - 60) } }
     /// The typing box shows when the pointer is on the card, or it is in use. Never while the microphone is on.
-    var boxShown: Bool { !listening && (hover || typing || !draft.isEmpty) }
+    var boxShown: Bool { !listening && (hover || typing || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
 }
 
 /// The microphone level. Kept apart from Chat so ten updates a second redraw only the wave, not the whole thread.
@@ -1233,6 +1257,7 @@ struct ThreadView: View {
                     if old.content != now.content || old.box != now.box {
                         // the thread grew or shrank: follow it only if it was at the bottom
                         if chat.atBottom { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                        else if now.room - now.y < 24 { chat.atBottom = true; if chat.unseen != 0 { chat.unseen = 0 } }
                     } else {
                         // it was scrolled, by hand or by the line above
                         let bottom = now.room - now.y < 24
@@ -1285,7 +1310,7 @@ struct ThreadView: View {
                     Text(chat.draft.isEmpty ? "Type a message" : chat.draft).foregroundStyle(chat.draft.isEmpty ? Color.secondary : Color.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    TextField(chat.canType ? "Type a message" : "No Claude session to type to", text: $chat.draft, axis: .vertical)
+                    TextField(chat.canType ? (chat.toName.isEmpty ? "Type a message" : "Message \(chat.toName)") : "No Claude session to type to", text: $chat.draft, axis: .vertical)
                         .textFieldStyle(.plain).lineLimit(1...5).focused($boxFocused)
                         .onSubmit { submit() }
                         .onExitCommand { chat.onFocus(false) }          // Esc hands the keyboard back
@@ -1304,6 +1329,7 @@ struct ThreadView: View {
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.accentColor.opacity(chat.typing ? 0.6 : 0), lineWidth: 1))
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chat.boxFrame = $0 }
         .onChange(of: chat.focusRequest) { _, _ in boxFocused = true }
+        .onAppear { if chat.typing { boxFocused = true } }
         .onChange(of: chat.typing) { _, on in if !on { boxFocused = false } }
         .transition(.asymmetric(insertion: .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity), removal: .opacity))
     }
@@ -1410,7 +1436,15 @@ final class Hud {
         let host = HudHost(rootView: HudRoot(chat: chat, onHeight: { _ in }))
         host.sizingOptions = []
         panel.contentView = host
-        host.rootView = HudRoot(chat: chat, onHeight: { [weak self] h in self?.cardHeight = h })
+        host.rootView = HudRoot(chat: chat, onHeight: { [weak self] h in
+            guard let self else { return }
+            let grew = h > self.cardHeight; self.cardHeight = h
+            if grew, self.offset != .zero { DispatchQueue.main.async { self.settle() } }
+        })
+        // a screen was unplugged or rearranged: make sure the card is still somewhere it can be seen
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self?.settle() }
+        }
         // Clicking a bubble, the ✕ or the scroll bar must not take the keyboard away from the app being typed in:
         // only a click in the typing box does, or the menu's "Type a message…".
         (panel as? HudPanel)?.wantsKeyboard = { [weak self] in self.map { $0.keyboardAsked || $0.mouseInBox } ?? false }
@@ -1498,8 +1532,9 @@ final class Hud {
             if hoverOffAt == nil { hoverOffAt = Date() } else if Date().timeIntervalSince(hoverOffAt!) > 0.45 { chat.hover = false; hoverOffAt = nil; settle() }
         }
     }
-    /// In use right now: being read, scrolled, or typed in. It is not taken away then.
-    var inUse: Bool { mouseOverCard || chat.typing || !chat.draft.isEmpty }
+    /// In use right now: being read, scrolled, or typed in. It is not taken away then. (A draft left in the box does not
+    /// count: it is kept and is there again the next time the card comes up.)
+    var inUse: Bool { mouseOverCard || chat.typing }
     func hide() {
         guard visible, !chat.pinned else { return }
         if inUse { show(hideAfter: 2); return }
@@ -1844,7 +1879,7 @@ final class Prefs: ObservableObject {
         recording = false; pause(false)
     }
     func resetHotKey() {
-        if setHotKey(kVK_ANSI_Z, optionKey, "⌥Z") { hotkey = "⌥Z"; hotkeyNote = "Back to ⌥Z." }
+        if setHotKey(defaultHotKeyCode, optionKey, "⌥Z") { hotkey = "⌥Z"; hotkeyNote = "Back to ⌥Z." }
     }
 }
 
@@ -1869,6 +1904,25 @@ func reservedShortcut(code: Int, mods: Int) -> Bool {
     if mods == cmdKey | optionKey && [kVK_Escape, kVK_Space].contains(code) { return true }     // Force Quit, Finder search
     return false
 }
+/// The key that types this letter on the current keyboard layout. On a German or French keyboard the key labelled Z is
+/// not where the US one is, and a shortcut is registered by position.
+func keyCodeTyping(_ letter: String) -> Int? {
+    guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+          let ptr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue() as Data
+    return data.withUnsafeBytes { raw -> Int? in
+        guard let layout = raw.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return nil }
+        for code in 0..<51 {
+            var dead: UInt32 = 0; var len = 0; var chars = [UniChar](repeating: 0, count: 4)
+            let st = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &len, &chars)
+            if st == noErr, len > 0, String(utf16CodeUnits: chars, count: len).lowercased() == letter { return code }
+        }
+        return nil
+    }
+}
+/// ⌥Z, wherever Z is on this keyboard (the US position when the layout has no Z, as on a Russian or Greek one).
+var defaultHotKeyCode: Int { keyCodeTyping("z") ?? kVK_ANSI_Z }
+
 func keyName(_ e: NSEvent) -> String {
     switch Int(e.keyCode) {
     case kVK_Space: return "Space"
@@ -2004,6 +2058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     var speak = false                   // read Claude's replies aloud; off at every launch
     var tail: Tail?
     var tailID = ""
+    var typedSent: String?              // the message last sent from the typing box, until it is known to have gone through
     var awaiting = false                // words were sent; watching for the reply
     var awaitedID = ""                  // the session those words went to: the reply is only ever read from that one
     var awaitedMissingSince: Date?
@@ -2200,7 +2255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
 
     /// The menu's "Type a message…": the card comes up with the keyboard in its typing box.
     @objc func typeMessage() {
-        guard !listening else { hud.note("The mic is on. Tap \(hotkeyLabel) to send what you said, then type.", hideAfter: 5); return }
+        guard !listening, !busyToggle else { hud.note("The mic is on. Tap \(hotkeyLabel) to send what you said, then type.", hideAfter: 5); return }
         guard let t = target, t.deliverable else {
             hud.header("VOICEKEY", .secondary)
             hud.note(target.map { "\"\($0.name)\" is \($0.state). Pick another session from the menu bar." } ?? "No Claude session is open. Start one with claude, then type to it here.", hideAfter: 7)
@@ -2219,16 +2274,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             return
         }
         if let why = typedRefusal(text) { hud.note(why, hideAfter: 7); return }
+        // The card can still show another session's thread (the one it followed closed, or can't take words right now).
+        // Show where this would go first; the words stay in the box and a second Return sends them.
+        if !hud.chat.msgs.isEmpty, !tailID.isEmpty, tailID != t.id {
+            vlog("typed: the card showed another session; now showing \(t.name)")
+            hud.chat.msgs = []; tail = nil; tailID = ""; awaiting = false; hud.chat.working = false
+            loadRecent(t); if tailID.isEmpty { tailID = t.id }
+            hud.header("NOW TALKING TO  \(t.name.uppercased())", .secondary)
+            hud.note("This will go to \"\(t.name)\". Press Return again to send it there.", hideAfter: 8)
+            return
+        }
         stopSpeaking()
         hud.wake(); hud.chat.draft = ""
         talkingToID = t.id; stickyID = t.id
         vlog("typed: \(said(text))")
+        typedSent = sanitize(text)
         send(text)
     }
     /// The ✕ on the card: out of the way, and quiet.
     func closeCard() {
         vlog("card closed")
         stopSpeaking()
+        if listening { cancelListening("Cancelled.") }      // closing it never leaves the microphone on out of sight
         hud.dismiss(); render()
     }
     /// Copy, paste, undo and select-all in the typing box need an Edit menu to exist, even though a menu-bar app never shows it.
@@ -2307,6 +2374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
 
     /// The last few messages of that session, so the thread is not empty.
     func loadRecent(_ s: CSession) {
+        hud.chat.atBottom = true; hud.chat.unseen = 0
         guard let url = transcriptURL(s.id) else { return }
         let t = Tail(url: url, fromEnd: true, back: 400_000)
         var recent: [Msg] = []
@@ -2404,6 +2472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
                 }
                 self.hud.chat.note = ""
                 self.hud.header("TO  \(t.name.uppercased())", .red)
+                // the mic is live: the card shows it even if it was closed while getting ready, and the keyboard is not left in a hidden box
+                self.hud.wake(); self.hud.dropKeyboard()
                 self.hud.show(hideAfter: nil); self.render()
                 self.levelTimer?.invalidate()
                 self.levelTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self, weak l] _ in
@@ -2583,12 +2653,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             switch result {
             case .sent:
                 mark(.sent); self.hud.chat.sentPulse += 1
+                if self.typedSent == text { self.typedSent = nil }
                 self.awaiting = true; self.sawBusy = false
                 self.hud.chat.working = true; self.hud.chat.activity = ""
                 if !self.listening { self.hud.header(t.name.uppercased(), .green) }
                 self.hud.show(hideAfter: self.listening ? nil : 180)
-            case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its \(t.host.name) tab, then say it again.", text)
-            case .asking: mark(.failed); self.fail("Claude is asking a question in \"\(t.name)\". Answer it in \(t.host.name) first, then say it again.", text)
+            case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its \(t.host.name) tab, then send it again.", text)
+            case .asking: mark(.failed); self.fail("Claude is asking a question in \"\(t.name)\". Answer it in \(t.host.name) first, then send it again.", text)
+            case .inCommand: mark(.failed); self.fail("The prompt in \"\(t.name)\" has a command started (it begins with ! or /). Clear it in \(t.host.name) first, then send this again.", text)
             case .midStep: mark(.failed); self.fail("Claude is in the middle of a step in \(t.host.name), and VoiceKey can't see that screen to know whether it's asking you something. Try again when it's done.", text)
             case .gone: mark(.failed); self.fail("That Claude session has closed. Pick another from the menu bar.", text)
             case .noTab: mark(.failed); self.fail(t.host.supported ? "VoiceKey couldn't find the \(t.host.name) tab for \"\(t.name)\"." : "\"\(t.name)\" runs in \(t.host.name), which VoiceKey can't type into. It works with Terminal, iTerm2, Ghostty, VS Code and Cursor.", text)
@@ -2603,8 +2675,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     func fail(_ why: String, _ text: String) {
         vlog("send failed: \(why)")
         if !listening && !awaiting { talkingToID = nil }
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
         if !listening { hud.header("NOT SENT", .red) }
+        if typedSent == text, hud.chat.draft.isEmpty {       // it was typed: back in the box, and the clipboard is left alone
+            typedSent = nil; hud.chat.draft = text
+            hud.note(why + " Your words are back in the box.", hideAfter: 10); return
+        }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
         hud.note(why + " Your words are on the clipboard.", hideAfter: 10)
     }
 
@@ -2746,6 +2822,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         typeItem.isEnabled = !listening
         let can = target?.deliverable == true
         if hud.chat.canType != can { hud.chat.canType = can }
+        let to = can ? (target?.name ?? "") : ""
+        if hud.chat.toName != to { hud.chat.toName = to }
     }
 
     // MARK: hotkey (Option+Z). Carbon hotkeys need no Accessibility permission.
@@ -2757,11 +2835,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         if !handlerInstalled { handlerInstalled = true; installHotKeyHandler() }
         if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil }
         let d = UserDefaults.standard
-        var code = d.object(forKey: "hotKeyCode") as? Int ?? kVK_ANSI_Z
+        var code = d.object(forKey: "hotKeyCode") as? Int ?? defaultHotKeyCode
         var mods = d.object(forKey: "hotKeyMods") as? Int ?? optionKey
         if !validHotKey(code: code, mods: mods) {      // a hand-edited or broken setting: fall back to ⌥Z
             vlog("saved shortcut \(code)/\(mods) is not usable, using ⌥Z")
-            code = kVK_ANSI_Z; mods = optionKey
+            code = defaultHotKeyCode; mods = optionKey
             for k in ["hotKeyCode", "hotKeyMods", "hotKeyLabel"] { d.removeObject(forKey: k) }
         }
         let id = EventHotKeyID(signature: OSType(0x564B_4559), id: 1)   // 'VKEY'
@@ -3005,6 +3083,25 @@ func selfTest() -> Int32 {
     // a tab that is asking a question must not be typed into
     check("asking: permission prompt", tabIsAsking("Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel"))
     check("asking: numbered choice only", tabIsAsking("Pick one\n❯ 2. Option B\n  3. Option C"))
+    check("asking: (y/n) typed into the box is the person's own words", !tabIsAsking("● Done.\n────────\n❯ should the script ask (y/n) or [y/n]? esc to cancel works?\n────────\n  ? for shortcuts"))
+    check("asking: a two-line message in the box that says enter to confirm", !tabIsAsking("────────\n❯ make the dialog say\n  press enter to confirm\n────────\n  ⏵⏵ auto mode on"))
+    check("command: shell mode holds a command", promptHoldsCommand("⏺ fig\n────────\n! \n────────\n  ! for shell mode"))
+    check("command: shell mode with a command typed", promptHoldsCommand("⏺ fig\n────────\n! ls -la\n────────\n  ! for shell mode"))
+    check("command: a slash already typed", promptHoldsCommand("  ❯ /clear   Clear the conversation\n────────\n❯ /\n────────\n  ⏵⏵ auto mode on"))
+    check("command: an empty prompt holds none", !promptHoldsCommand("⏺ fig\n────────\n❯ \n────────\n  ⏵⏵ auto mode on"))
+    check("command: a suggested message holds none", !promptHoldsCommand("⏺ fig\n────────\n❯ Reply with just the word pear.\n────────\n  ⏵⏵ auto mode on"))
+    check("command: a draft with a path in it holds none", !promptHoldsCommand("────────\n❯ look at src/main.swift please\n────────"))
+    check("command: no prompt box at all holds none", !promptHoldsCommand("Do you want to proceed?\n❯ 1. Yes\n  2. No"))
+    check("typed: a file path is not called a slash command", typedRefusal("/Users/me/a.txt has a typo")?.contains("Slash commands") == false)
+    check("typed: a file path is still not sent changed", typedRefusal("/Users/me/a.txt has a typo") != nil)
+    check("typed: ~ in front is refused, not stripped", typedRefusal("~/.zshrc is broken") != nil)
+    check("typed: a leading minus is refused, not stripped", typedRefusal("-1 should be 1") != nil)
+    check("typed: a symbol later in the message is fine", typedRefusal("why is ~/.zshrc broken, and what is #123?") == nil)
+    check("typed: over 4,000 characters is refused, not cut", typedRefusal(String(repeating: "word ", count: 900)) != nil)
+    check("typed: 4,000 characters is fine", typedRefusal(String(repeating: "a", count: 4000)) == nil)
+    check("typed: what passes is sent exactly as typed", ["Explain Python classes.", "why is ~/.zshrc broken?", "2 + 2", "\"quoted\" words"].allSatisfy { typedRefusal($0) == nil && sanitize($0) == $0 })
+    check("box: a draft of only spaces does not hold the box open", { let c = Chat(); c.draft = "   \n"; return !c.boxShown }())
+    check("hotkey: the default is a usable shortcut on this keyboard", validHotKey(code: defaultHotKeyCode, mods: optionKey))
     check("asking: normal prompt is fine", !tabIsAsking("● Done. It is live.\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"))
     check("asking: old question scrolled away", !tabIsAsking("Esc to cancel\n" + String(repeating: "line\n", count: 30) + "❯ "))
     // a question answered a moment ago is still in the scrollback, right above a fresh session's prompt box
