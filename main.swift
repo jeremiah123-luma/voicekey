@@ -91,7 +91,7 @@ struct CSession: Equatable {
         if !host.supported { return "in \(host.name), which VoiceKey can't type into" }
         if tty.isEmpty || !foreground { return "not reading the keyboard" }
         let where_ = host == .terminal ? "" : "  ·  \(host.name)"
-        return (status == "busy" ? "working" : "idle") + where_
+        return (status == "busy" ? "working" : status == "waiting" ? "asking you something" : "idle") + where_
     }
 }
 
@@ -163,7 +163,13 @@ func parseSession(_ data: Data, states: [Int32: PState], tree: PTree = [:]) -> C
 func scanSessions() -> [CSession] {
     let dir = claudeDir.appendingPathComponent("sessions")
     let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".json") }
-    let datas = files.compactMap { try? Data(contentsOf: dir.appendingPathComponent($0)) }
+    // only ordinary small files: a pipe, a device or a huge file in that folder must not hang or bloat the scan
+    let datas = files.compactMap { f -> Data? in
+        let path = dir.appendingPathComponent(f).path
+        guard let at = try? FileManager.default.attributesOfItem(atPath: path), at[.type] as? FileAttributeType == .typeRegular,
+              let size = at[.size] as? UInt64, size < 1_000_000 else { return nil }
+        return FileManager.default.contents(atPath: path)
+    }
     let states = processStates(files.compactMap { Int32($0.dropLast(5)) })
     let tree = processTree()
     return datas.compactMap { parseSession($0, states: states, tree: tree) }.sorted { ($0.deliverable ? 1 : 0, $0.updated) > ($1.deliverable ? 1 : 0, $1.updated) }
@@ -174,11 +180,18 @@ func scanSessions() -> [CSession] {
 /// What is safe to type into Claude's prompt: one line, no control characters, and no leading character that Claude Code
 /// treats as a command ("!" runs a shell command, "/" a slash command, "#" writes memory, "@" opens a file picker).
 func sanitize(_ raw: String) -> String {
-    var s = String(String.UnicodeScalarView(raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) ? " " : $0 }))
+    // every control, invisible or line-breaking character and every kind of space becomes one plain space
+    // (the joiner inside emoji like 👨‍👩‍👧 is kept)
+    var s = String(String.UnicodeScalarView(raw.unicodeScalars.map { u -> Unicode.Scalar in
+        if u.value == 0x200D { return u }
+        return CharacterSet.controlCharacters.contains(u) || CharacterSet.newlines.contains(u) || u.properties.isWhitespace || u.properties.generalCategory == .format ? " " : u
+    }))
     while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
-    s = s.trimmingCharacters(in: .whitespaces)
-    while let c = s.first, "!/#@&$\\-~`|;<> ".contains(c) { s.removeFirst() }
-    return String(s.prefix(4000))
+    s = String(s.prefix(4000))
+    // nothing Claude Code reads as a command may lead, however many of them are stacked
+    while let c = s.unicodeScalars.first, "!/#@&$\\-~`|;<> ".unicodeScalars.contains(c) || c.value == 0x200D { s.unicodeScalars.removeFirst() }
+    while s.hasSuffix(" ") { s.removeLast() }
+    return s
 }
 
 func appleScriptString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
@@ -189,7 +202,8 @@ enum Delivery: Equatable { case sent, paused, asking, midStep, noTab, notAllowed
 /// Typing there would not be a message: Return would pick whatever choice is highlighted.
 func tabIsAsking(_ contents: String) -> Bool {
     let tail = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).joined(separator: "\n")
-    if tail.contains("Esc to cancel") || tail.contains("Enter to select") || tail.contains("Enter to confirm") || tail.contains("(y/n)") || tail.contains("[y/N]") || tail.contains("[Y/n]") { return true }
+    let low = tail.lowercased()
+    if ["esc to cancel", "enter to select", "enter to confirm", "(y/n)", "[y/n]", "do you want to proceed?"].contains(where: low.contains) { return true }
     let lines = tail.split(separator: "\n").map(String.init)
     guard let i = lines.lastIndex(where: { $0.range(of: "^\\s*❯\\s*\\d+\\.\\s", options: .regularExpression) != nil }) else { return false }
     return lines.indices.contains { $0 != i && abs($0 - i) <= 6 && lines[$0].range(of: "^\\s*\\d+\\.\\s", options: .regularExpression) != nil }
@@ -201,6 +215,7 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     guard let st = processStates([s.pid])[s.pid], isClaude(st.comm) else { return .gone }
     guard st.stat.contains("+"), !st.stat.contains("T") else { return .paused }
     guard st.tty.hasPrefix("tty"), "/dev/" + st.tty == s.tty else { return .noTab }
+    if sessionWaiting(s.pid) { return .asking }      // Claude Code says it is showing a question: Return would answer it
     switch s.host {
     case .terminal: break
     case .iterm: return deliverITerm(text, to: s)
@@ -265,7 +280,7 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     // Look at the prompt a moment later; while the words are still sitting in it, press Return again on its own.
     for attempt in 1...3 {
         Thread.sleep(forTimeInterval: attempt == 1 ? 0.4 : 0.6)
-        guard let shown = readTabTail(s.tty), inputStillPending(shown, text) else { break }
+        guard !sessionWaiting(s.pid), let shown = readTabTail(s.tty), inputStillPending(shown, text) else { break }
         vlog("words still in the prompt (attempt \(attempt)), pressing Return")
         pressReturn(s.tty)
     }
@@ -320,6 +335,7 @@ func pressReturn(_ tty: String) {
 /// divider lines. A long message can be taller than what's read, and Claude Code shows a long paste as "[Pasted text #n]"
 /// followed by only its end, so the box is matched on the end of the words, spaces ignored.
 func inputStillPending(_ shown: String, _ text: String) -> Bool {
+    if tabIsAsking(shown) { return false }      // a question repeats the command it asks about: never mistake that for the prompt box
     let lines = shown.split(separator: "\n", omittingEmptySubsequences: true).map { $0.trimmingCharacters(in: .whitespaces) }
     let dividers = lines.indices.filter { lines[$0].hasPrefix("──") }
     guard let bottom = dividers.last else { return false }
@@ -400,7 +416,7 @@ func deliverITerm(_ text: String, to s: CSession) -> Delivery {
     _ = runAppleScript(itermScript(s.tty, "write text \"\""))
     for attempt in 1...2 {
         Thread.sleep(forTimeInterval: 0.5)
-        guard let shown = itermTail(s.tty), inputStillPending(shown, text) else { break }
+        guard !sessionWaiting(s.pid), let shown = itermTail(s.tty), inputStillPending(shown, text) else { break }
         vlog("iTerm2: words still in the prompt (attempt \(attempt)), pressing Return")
         _ = runAppleScript(itermScript(s.tty, "write text \"\""))
     }
@@ -467,6 +483,7 @@ func pickGhosttyTerminal(_ rows: [[String]], tty: String, cwd: String, name: Str
 
 /// VS Code and Cursor: a small extension (VoiceKey Bridge) listens on a socket in VoiceKey's folder and types into
 /// the terminal whose shell started this Claude session.
+let bridgeVersion = "1.0.1"      // the VoiceKey Bridge packed into this app (build.sh checks it against tools/vscode-bridge/package.json)
 let bridgeDir = home.appendingPathComponent("Library/Application Support/VoiceKey/bridge")
 func bridgeCall(_ sock: String, _ req: [String: Any], timeout: Int = 2) -> [String: Any]? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -546,6 +563,13 @@ func openToolUses(_ txt: String) -> Bool {
 func probe(_ text: String) -> String {
     String(text.prefix(30)).replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
+/// Claude Code's own word for it: "waiting" while it shows a permission question or a picker (waitingFor says which).
+func sessionWaiting(_ pid: Int32) -> Bool { sessionStatus(pid) == "waiting" }
+func sessionStatus(_ pid: Int32) -> String {
+    guard let d = FileManager.default.contents(atPath: claudeDir.appendingPathComponent("sessions/\(pid).json").path), d.count < 1_000_000,
+          let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "" }
+    return j["status"] as? String ?? ""
+}
 func sessionBusy(_ pid: Int32) -> Bool {
     guard let d = try? Data(contentsOf: claudeDir.appendingPathComponent("sessions/\(pid).json")),
           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return false }
@@ -557,11 +581,19 @@ func confirmSent(_ s: CSession, _ text: String, pressAgain: () -> Void) {
     for attempt in 1...2 {
         Thread.sleep(forTimeInterval: 1.0)
         if transcriptTail(s.id, bytes: 64_000)?.contains(p) == true || sessionBusy(s.pid) { return }
+        if sessionWaiting(s.pid) || transcriptMidStep(s.id) { return }      // a question came up: Return would answer it
         vlog("\(s.host.name): words not in the transcript yet (attempt \(attempt)), pressing Return")
         pressAgain()
     }
 }
 
+enum BridgeState { case missing, old, current }
+/// From the editor's extension folder names ("jeremiahsleman.voicekey-bridge-1.0.0"): is the bridge there, and is it this app's version?
+func bridgeState(_ folders: [String]) -> BridgeState {
+    let mine = folders.filter { $0.hasPrefix("jeremiahsleman.voicekey-bridge") }
+    if mine.isEmpty { return .missing }
+    return mine.contains { $0.hasSuffix("-" + bridgeVersion) || $0.contains("-" + bridgeVersion + "-") } ? .current : .old
+}
 /// Install the VoiceKey Bridge extension into VS Code or Cursor with their own command-line tool.
 func installBridge(_ host: Host) -> String {
     let ids = host == .cursor ? ["com.todesktop.230313mzl4w4u92"] : ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.exafunction.windsurf"]
@@ -621,10 +653,20 @@ func parseTranscriptLine(_ line: Substring) -> [Line] {
         if parts.contains(where: { $0["type"] as? String == "tool_result" }) { return [] }
         text = parts.compactMap { $0["text"] as? String }.joined(separator: " ")
     }
+    // a long message is stored wrapped in a <pasted_content id="…"> tag: the words inside are still the user's
+    text = text.replacingOccurrences(of: "</?pasted_content[^>]*>", with: " ", options: .regularExpression)
     text = text.trimmingCharacters(in: .whitespacesAndNewlines)
     // hook output, pasted command wrappers and summaries are not something the user said
     if text.isEmpty || text.hasPrefix("<") || text.hasPrefix("Stop hook") || text.hasPrefix("This session is being continued") || text.hasPrefix("[Request interrupted") { return [] }
     return [.me(text)]
+}
+
+/// True when a prompt in the transcript is (or contains) the words that were sent. Spaces are ignored: a long message
+/// comes back with its own line breaks.
+func echoMatches(_ shown: String, sent: String) -> Bool {
+    func squash(_ x: String) -> String { x.filter { !$0.isWhitespace } }
+    let want = squash(String(sent.prefix(40)))
+    return !want.isEmpty && squash(shown).contains(want)
 }
 
 /// Follows one transcript file from a byte offset, handing back whole new lines.
@@ -1422,15 +1464,18 @@ final class Prefs: ObservableObject {
             if let g = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") {
                 let v = (Bundle(url: g)?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
                 if v.compare("1.3", options: .numeric) == .orderedAscending { rows.append(TermRow(name: "Ghostty", state: "Needs Ghostty 1.3 or later (you have \(v))", good: false)) }
-                else { let p = perm("com.mitchellh.ghostty"); rows.append(TermRow(name: "Ghostty", state: p.0 == "Allowed" ? "Allowed. Tabs are matched by folder." : p.0, good: p.1, action: p.2)) }
+                else { let p = perm("com.mitchellh.ghostty"); rows.append(TermRow(name: "Ghostty", state: p.0, good: p.1, action: p.2)) }
             } else { rows.append(TermRow(name: "Ghostty", state: "Not installed", good: false)) }
             for (name, host, ext) in [("VS Code", Host.vscode, ".vscode"), ("Cursor", Host.cursor, ".cursor")] {
                 let ids = host == .cursor ? ["com.todesktop.230313mzl4w4u92"] : ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.exafunction.windsurf"]
                 guard ids.contains(where: appInstalled) else { rows.append(TermRow(name: name, state: "Not installed", good: false)); continue }
                 let dir = home.appendingPathComponent("\(ext)/extensions")
-                let has = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0.hasPrefix("jeremiahsleman.voicekey-bridge") }
-                rows.append(has ? TermRow(name: name, state: "Bridge installed", good: true, action: "Reinstall")
-                                : TermRow(name: name, state: "Needs the VoiceKey Bridge extension", good: false, action: "Install"))
+                let found = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasPrefix("jeremiahsleman.voicekey-bridge") }
+                switch bridgeState(found) {
+                case .current: rows.append(TermRow(name: name, state: "Bridge installed", good: true, action: "Reinstall"))
+                case .old: rows.append(TermRow(name: name, state: "The bridge has an update", good: false, action: "Update"))
+                case .missing: rows.append(TermRow(name: name, state: "Needs the VoiceKey Bridge extension", good: false, action: "Install"))
+                }
             }
             DispatchQueue.main.async { self?.terminals = rows }
         }
@@ -1639,6 +1684,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     var tail: Tail?
     var tailID = ""
     var awaiting = false                // words were sent; watching for the reply
+    var awaitedID = ""                  // the session those words went to: the reply is only ever read from that one
+    var awaitedMissingSince: Date?
     var sawBusy = false
     var sentAt = Date.distantPast
     var lastReply = ""
@@ -2105,6 +2152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         // start reading the transcript from where it ends now, so only what comes after these words is shown
         if tailID != t.id || tail == nil { tail = transcriptURL(t.id).map { Tail(url: $0, fromEnd: true) }; tailID = t.id } else { drain() }
         let id = hud.chat.msgs[i].id
+        // Watch for these words from now: Claude can answer before the send routine has even returned.
+        sentText = text; echoSeen = false; lastReply = ""; replySinceSend = ""; sentAt = Date(); awaitedID = t.id; awaitedMissingSince = nil
         // still not typed after a few seconds: macOS is almost certainly holding it behind its permission question
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, self.hud.chat.msgs.first(where: { $0.id == id })?.state == .sending else { return }
@@ -2114,15 +2163,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             guard let self else { return }
             vlog("deliver to \(t.name) -> \(result) in \(ms) ms: \(said(text))")
             func mark(_ st: Msg.State) { if let k = self.hud.chat.msgs.firstIndex(where: { $0.id == id }) { self.hud.chat.msgs[k].state = st } }
+            if result != .sent, self.sentText == text { self.sentText = "" }
             switch result {
             case .sent:
                 mark(.sent); self.hud.chat.sentPulse += 1
-                self.awaiting = true; self.sawBusy = false; self.sentAt = Date(); self.lastReply = ""; self.echoSeen = false; self.sentText = text
+                self.awaiting = true; self.sawBusy = false
                 self.hud.chat.working = true; self.hud.chat.activity = ""
                 if !self.listening { self.hud.header(t.name.uppercased(), .green) }
                 self.hud.show(hideAfter: self.listening ? nil : 180)
             case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its \(t.host.name) tab, then say it again.", text)
-            case .asking: mark(.failed); self.fail("Claude is asking a question in that tab. Answer it there first.", text)
+            case .asking: mark(.failed); self.fail("Claude is asking a question in \"\(t.name)\". Answer it in \(t.host.name) first, then say it again.", text)
             case .midStep: mark(.failed); self.fail("Claude is in the middle of a step in \(t.host.name), and VoiceKey can't see that screen to know whether it's asking you something. Try again when it's done.", text)
             case .gone: mark(.failed); self.fail("That Claude session has closed. Pick another from the menu bar.", text)
             case .noTab: mark(.failed); self.fail(t.host.supported ? "VoiceKey couldn't find the \(t.host.name) tab for \"\(t.name)\"." : "\"\(t.name)\" runs in \(t.host.name), which VoiceKey can't type into. It works with Terminal, iTerm2, Ghostty, VS Code and Cursor.", text)
@@ -2148,6 +2198,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     var echoSeen = false                // the sent words have shown up in the transcript: what follows answers them
     var sentText = ""
     var lastReplyID: UUID?
+    var replySinceSend = ""             // Claude's latest text since the words went out, whether or not the words were seen coming back
+    var replySinceSendID: UUID?
 
     /// New transcript lines into the thread.
     func drain() {
@@ -2158,6 +2210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             case .claude(let text):
                 let m = Msg(role: .claude, text: text)
                 hud.chat.msgs.append(m); hud.chat.trim(); hud.chat.activity = ""
+                replySinceSend = text; replySinceSendID = m.id
                 if echoSeen || !awaiting { lastReply = text; lastReplyID = m.id }
                 if !hud.chat.pinned || awaiting { hud.show(hideAfter: awaiting ? 180 : 12) }
             case .tool(let name):
@@ -2165,7 +2218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             case .me(let text):
                 // the user's own words coming back from the transcript: already shown when they were sent
                 let clean = plain(text, limit: 600)
-                if awaiting, !sentText.isEmpty, clean.contains(sentText.prefix(40)) { echoSeen = true; lastReply = "" }
+                if !sentText.isEmpty, echoMatches(clean, sent: sentText) { echoSeen = true; lastReply = ""; replySinceSend = "" }
                 if !hud.chat.msgs.suffix(6).contains(where: { $0.role == .me && (clean.hasPrefix($0.text.prefix(40)) || $0.text.hasPrefix(clean.prefix(40))) }) {
                     hud.chat.msgs.append(Msg(role: .me, text: clean)); hud.chat.trim()
                 }
@@ -2174,7 +2227,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     }
 
     func pollReply() {
-        guard awaiting || hud.chat.pinned, let t = target else { return }
+        guard awaiting || hud.chat.pinned else { return }
+        // While a reply is awaited, only the session the words went to counts. If it closes, stop: never fall through
+        // to another session and show (or read aloud) its messages as the answer.
+        let found = awaiting ? sessions.first(where: { $0.id == awaitedID }) : target
+        if awaiting, found == nil {
+            if awaitedMissingSince == nil { awaitedMissingSince = Date() }
+            if Date().timeIntervalSince(awaitedMissingSince!) > 4 {
+                awaiting = false; hud.chat.working = false; hud.chat.activity = ""; talkingToID = nil; awaitedMissingSince = nil
+                vlog("the session closed before its reply was done")
+                hud.note("That Claude session closed before it finished answering.", hideAfter: 7)
+            }
+            return
+        }
+        awaitedMissingSince = nil
+        guard let t = found else { return }
         if tailID != t.id || tail == nil {
             guard let url = transcriptURL(t.id) else { return }      // a brand-new session has no transcript until its first prompt
             tail = Tail(url: url, fromEnd: !awaiting); tailID = t.id
@@ -2183,11 +2250,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         guard awaiting else { return }
         if t.status == "busy" { sawBusy = true }
         let waited = Date().timeIntervalSince(sentAt)
-        if !echoSeen && waited > 45 { echoSeen = true }     // never saw the words come back (transcript format changed?): stop insisting
+        if !echoSeen && waited > 45 {     // never saw the words come back (transcript format changed?): stop insisting
+            echoSeen = true
+            if lastReply.isEmpty { lastReply = replySinceSend; lastReplyID = replySinceSendID }
+        }
         // Done when the reply is in and the transcript has been quiet while Claude is not working. Replies can finish in under a
         // second, faster than the status file can show "busy", so busy is not required. A long job keeps writing lines or stays busy.
         let quiet = Date().timeIntervalSince(lastLineAt)
-        let finished = echoSeen && !lastReply.isEmpty && t.status != "busy" && quiet > (sawBusy ? 1.0 : 2.0)
+        // No text at all after half a minute of quiet (Claude only ran a tool, or the words never took): stop waiting.
+        let finished = echoSeen && t.status != "busy" && ((!lastReply.isEmpty && quiet > (sawBusy ? 1.0 : 2.0)) || (quiet > 30 && waited > 30))
         if finished || waited > 1800 {
             awaiting = false; hud.chat.working = false; hud.chat.activity = ""; if !listening { talkingToID = nil }
             vlog("reply done after \(String(format: "%.1f", waited)) s (\(lastReply.count) chars)")
@@ -2348,6 +2419,10 @@ func selfTest() -> Int32 {
     // asking: a past prompt that began with "1." is not a question
     check("past numbered prompt is not asking", !tabIsAsking("❯ 1. fix the login page\n\n⏺ Done.\n\n❯ "))
     check("real choice list is asking", tabIsAsking(" Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently"))
+    let realAsk = "  ⎿  $ touch /tmp/x/asked.txt\n────────\n Bash command\n Create a marker file\n╌╌╌╌╌╌╌╌\n touch /tmp/x/asked.txt\n╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/x from this project\n   3. No\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel"
+    check("real permission screen is asking", tabIsAsking(realAsk))
+    check("permission screen that repeats the words is NOT pending", !inputStillPending(realAsk, "Use the Bash tool to run exactly this command: touch /tmp/x/asked.txt"))
+    check("lowercase esc to cancel is asking", tabIsAsking("Pick a model\n  sonnet\n  opus\n esc to cancel"))
     // probe matches the transcript's escaping
     check("probe escapes quotes", probe(#"say "hi" to C:\temp"#) == #"say \"hi\" to C:\\temp"#)
     let jsonLine = String(data: try! JSONSerialization.data(withJSONObject: ["content": #""Quoted" start, then more words"#]), encoding: .utf8)!
@@ -2370,6 +2445,10 @@ func selfTest() -> Int32 {
     check("path with claude in a folder is not Claude", !isClaude("/private/tmp/claude-501/VoiceKey"))
     // bridge: nothing listening
     check("bridge with no socket answers nil", bridgeCall("/tmp/voicekey-no-such-\(getpid()).sock", ["op": "find"], timeout: 1) == nil)
+    check("bridge missing", bridgeState(["ms-python.python-2024.1.0"]) == .missing)
+    check("bridge old", bridgeState(["jeremiahsleman.voicekey-bridge-1.0.0"]) == .old)
+    check("bridge current", bridgeState(["jeremiahsleman.voicekey-bridge-" + bridgeVersion]) == .current)
+    check("bridge current beside an old copy", bridgeState(["jeremiahsleman.voicekey-bridge-1.0.0", "jeremiahsleman.voicekey-bridge-" + bridgeVersion + "-universal"]) == .current)
     check("hotkey ⌥Z valid", validHotKey(code: kVK_ANSI_Z, mods: optionKey))
     check("hotkey F5 alone valid", validHotKey(code: kVK_F5, mods: 0))
     check("hotkey plain letter refused", !validHotKey(code: kVK_ANSI_Z, mods: 0))
@@ -2450,6 +2529,12 @@ func selfTest() -> Int32 {
     check("pending: text left in the box", inputStillPending("⏺ ok\n────\n❯ Hello What are you talking about? Hello.\n────\n  ⏵⏵ auto mode on", "Hello What are you talking about? Hello. more"))
     check("pending: submitted echo is not pending", !inputStillPending("❯ Hello What are you talking about?\n⏺ Hi there\n────\n❯ \n────\n  ⏵⏵ auto mode on", "Hello What are you talking about?"))
     check("pending: empty prompt", !inputStillPending("────\n❯ \n────", "anything"))
+    let pasted = #"{"type":"user","message":{"role":"user","content":"\n\n<pasted_content id=\"32a5\">\nLong message test. word1 is here.\nFirst of two."}}"#
+    check("pasted long message is the user's words", parseTranscriptLine(Substring(pasted)) == [.me("Long message test. word1 is here.\nFirst of two.")])
+    check("hook output is still skipped", parseTranscriptLine(Substring(#"{"type":"user","message":{"role":"user","content":"<system-reminder>x</system-reminder>"}}"#)).isEmpty)
+    check("echo matches across line breaks", echoMatches("Long message test. word1 is\nhere. word2", sent: "Long message test. word1 is here. word2 is here. word3"))
+    check("echo of other words does not match", !echoMatches("Something else entirely", sent: "Long message test."))
+    check("echo of nothing does not match", !echoMatches("anything", sent: "   "))
     check("pending: long paste placeholder", inputStillPending("⏺ two\n────\n❯ [Pasted text #2]item79 fine. item80 fine.\n  just the word done.\n────\n  paste again to expand", "Paste check two. item1 fine. … Reply with just the word done."))
     let tall = "  word31 is here. word32 is\n  here. Reply with just the word plum.\n────\n  ⏵⏵ auto mode on"
     check("pending: box taller than what was read", inputStillPending(tall, "Long message test. word1 … word32 is here. Reply with just the word plum."))
@@ -2485,6 +2570,32 @@ func selfTest() -> Int32 {
     check("plain limit", plain(String(repeating: "a", count: 900), limit: 100).count == 101)
     // real data on this Mac
     let live = scanSessions(); check("live session scan runs", true, "\(live.count) sessions: \(live.map { "\($0.name) [\($0.state)]" }.joined(separator: ", "))")
+    // fuzz: random nasty strings through everything that handles text. Nothing may crash, and what is typed must stay safe.
+    var seed: UInt64 = 0x5EED_1234
+    func rnd(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int((seed >> 33) % UInt64(n)) }
+    let bits = ["!", "/", "#", "@", "\\", "\"", "'", "`", "$(", "\n", "\r\n", "\t", "\u{0}", "\u{1b}[2J", "\u{7f}", "\u{200B}", "\u{FEFF}", "\u{202E}", "\u{2028}", "\u{00A0}",
+                "❯ 1. ", "  2. ", "────", "[Pasted text #3]", "Esc to cancel", "(y/n)", "```", "| a | b |", "# ", "**", "[x](", "🎉", "👨‍👩‍👧‍👦", "é", "ع", "日本",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"", "\"tool_use_id\":\"", "\"stop_reason\":\"end_turn\"",
+                "\"}}", "]}", "<pasted_content id=\"1\">", "hello", " ", "word ", "clear", "rm -rf ~", "0", "-", "~", "|", ";", "&", ">", "<"]
+    var unsafe = 0, tooLong = 0
+    for _ in 0..<4000 {
+        var t = ""
+        for _ in 0..<(1 + rnd(40)) { t += bits[rnd(bits.count)] }
+        let clean = sanitize(t)
+        if clean.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 || ($0.properties.generalCategory == .format && $0.value != 0x200D) || CharacterSet.newlines.contains($0) || ($0.properties.isWhitespace && $0 != " ") }) { unsafe += 1 }
+        if let f = clean.unicodeScalars.first, "!/#@&$\\-~`|;<> ".unicodeScalars.contains(f) || f.properties.isWhitespace { unsafe += 1 }
+        if clean.count > 4000 { tooLong += 1 }
+        _ = appleScriptString(clean); _ = probe(clean); _ = tabIsAsking(t); _ = inputStillPending(t, clean); _ = openToolUses(t)
+        _ = parseTranscriptLine(Substring(t)); _ = plain(t, limit: 1 + rnd(200)); _ = speechText(t); _ = echoMatches(t, sent: clean)
+        _ = parseSession(Data(t.utf8), states: [:]); _ = pickGhosttyTerminal([[t, t, t, t]], tty: t, cwd: t, name: t); _ = isClaude(t); _ = Host.from(t)
+    }
+    check("fuzz: 4000 random strings, typed text always safe", unsafe == 0, "\(unsafe) unsafe")
+    check("fuzz: typed text never over 4000", tooLong == 0)
+    check("sanitize: invisible mark before a slash", sanitize("\u{FEFF}/clear") == "clear" && sanitize("\u{200B} !ls") == "ls")
+    check("sanitize: no-break space before a bang", sanitize("\u{00A0}!ls") == "ls")
+    check("sanitize: stacked bang, no-break space, slash", sanitize("!\u{00A0}/clear") == "clear")
+    check("sanitize: family emoji kept whole", sanitize("hi 👨‍👩‍👧‍👦 there") == "hi 👨‍👩‍👧‍👦 there")
+    check("sanitize: direction override removed", !sanitize("abc\u{202E}def").unicodeScalars.contains { $0.value == 0x202E })
     print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED")
     return failed == 0 ? 0 : 1
 }
@@ -2516,6 +2627,13 @@ func transcribeFile(_ path: String) -> Int32 {
 
 let args = CommandLine.arguments
 if args.contains("--selftest") { exit(selfTest()) }
+if let i = args.firstIndex(of: "--check-screen"), i + 2 < args.count {     // tests: what VoiceKey makes of a saved screen
+    let shown = (try? String(contentsOfFile: args[i + 1], encoding: .utf8)) ?? ""
+    print("asking:", tabIsAsking(shown), " pending:", inputStillPending(shown, args[i + 2])); exit(0)
+}
+if let i = args.firstIndex(of: "--install-bridge"), i + 1 < args.count {     // the same install the Settings button runs
+    print(installBridge(args[i + 1] == "cursor" ? .cursor : .vscode)); exit(0)
+}
 if args.contains("--sessions") { for x in scanSessions() { print(x.pid, x.name, x.state, x.host.name) }; print("count", scanSessions().count); exit(0) }
 if let i = args.firstIndex(of: "--midstep"), i + 1 < args.count { print(transcriptMidStep(args[i + 1])); exit(0) }
 if let i = args.firstIndex(of: "--bridge-at"), i + 2 < args.count {      // error tests: one socket path

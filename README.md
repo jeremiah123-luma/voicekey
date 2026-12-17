@@ -33,7 +33,7 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 - **Pick which session hears you.** The menu-bar icon lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
 - **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Hover it to scroll back.
 - **Optional voice.** Turn on *Speak replies out loud* and replies are read in your Mac's voice, with the words lighting up as they're spoken. Off by default, every launch. <kbd>⌥ Z</kbd> or <kbd>Esc</kbd> stops it.
-- **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident). In Ghostty, VS Code and Cursor it can't see the screen, so it waits while Claude is in the middle of a step. It won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.
+- **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident). It checks two ways: Claude Code's own "waiting for an answer" status, and what the tab shows. In Ghostty, VS Code and Cursor it can't see the screen, so it also waits while Claude is in the middle of a step. It won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.
 - **Private.** Speech recognition is Apple's on-device model. Audio never leaves your Mac, and the log keeps timings only, never your words.
 
 ## Install
@@ -108,6 +108,8 @@ cd voicekey
 ## Known limits
 
 - Warp and other terminals aren't supported yet.
+- In VS Code and Cursor, VoiceKey types into the editor's built-in terminal. Cursor's Agents window has no terminal, and Cursor has had less testing than VS Code.
+- The bridge works in Restricted Mode, but not in remote windows (SSH, containers): Claude runs on another machine there.
 - In Ghostty, two tabs in the same folder with the same title can't be told apart; VoiceKey says so and copies your words.
 - English and the other languages Apple's on-device recognizer supports; it follows your Mac's language.
 - If Claude Code is in vim mode and the prompt is in NORMAL mode, typed words are treated as vim keys.

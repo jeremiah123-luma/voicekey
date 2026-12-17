@@ -10,15 +10,18 @@ const os = require('os');
 let server;
 let sock;
 
+// A terminal that hasn't started (held behind a trust question, or failed to launch) never reports its process id:
+// give each one a moment, all at once, and skip the ones that stay silent.
 async function terminalFor(pids) {
-  for (const t of vscode.window.terminals) {
-    const p = await t.processId;
-    if (p && pids.includes(p)) return t;
-  }
-  return null;
+  const quiet = new Promise(resolve => setTimeout(() => resolve(undefined), 400));
+  const found = await Promise.all(vscode.window.terminals.map(t =>
+    Promise.race([Promise.resolve(t.processId).catch(() => undefined), quiet]).then(p => (p && pids.includes(p) ? t : null))));
+  return found.find(Boolean) || null;
 }
 
 async function handle(req) {
+  // In a remote window (SSH, container, WSL) terminal process ids belong to another machine: a match would be a coincidence.
+  if (vscode.env.remoteName) return { ok: false, why: 'remote' };
   const pids = Array.isArray(req.pids) ? req.pids.filter(n => Number.isInteger(n)) : [];
   const t = await terminalFor(pids);
   if (!t) return { ok: false, why: 'not-here' };
@@ -35,10 +38,11 @@ function activate(context) {
   try { fs.unlinkSync(sock); } catch (_) {}
   server = net.createServer(conn => {
     let buf = '';
+    conn.setEncoding('utf8');      // whole characters only: a long message can arrive in pieces that split an emoji
     conn.setTimeout(3000, () => conn.destroy());
     conn.on('data', chunk => {
       buf += chunk;
-      if (buf.length > 20000) { conn.destroy(); return; }
+      if (buf.length > 64000) { conn.destroy(); return; }
       const nl = buf.indexOf('\n');
       if (nl < 0) return;
       let req;
@@ -47,7 +51,7 @@ function activate(context) {
     });
     conn.on('error', () => {});
   });
-  server.on('error', () => {});
+  server.on('error', e => console.error('VoiceKey Bridge could not open its socket at ' + sock + ': ' + e.message));
   server.listen(sock, () => { try { fs.chmodSync(sock, 0o600); } catch (_) {} });
   context.subscriptions.push({ dispose: deactivate });
 }

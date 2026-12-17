@@ -3,11 +3,30 @@
   "displayName": "VoiceKey Bridge",
   "description": "Lets the VoiceKey Mac app type what you say into the terminal where Claude Code runs.",
   "publisher": "jeremiahsleman",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/jeremiah123-luma/voicekey" },
-  "engines": { "vscode": "^1.80.0" },
-  "categories": ["Other"],
-  "activationEvents": ["onStartupFinished"],
-  "main": "./extension.js"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jeremiah123-luma/voicekey"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true,
+      "description": "The bridge only types into the terminal where Claude Code runs. It does not read the workspace."
+    },
+    "virtualWorkspaces": true
+  },
+  "extensionKind": [
+    "ui"
+  ]
 }

@@ -37,6 +37,9 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$TMP/AppIcon.iconset" -o "$TMP/AppIcon.icns"
 
+BV=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' tools/vscode-bridge/package.json | head -1)
+grep -q "let bridgeVersion = \"$BV\"" main.swift || { echo "bridgeVersion in main.swift does not match tools/vscode-bridge/package.json ($BV)"; exit 1; }
+
 echo "Packing the VS Code bridge…"
 BR="$TMP/bridge"; rm -rf "$BR"; mkdir -p "$BR/extension"
 cp tools/vscode-bridge/package.json tools/vscode-bridge/extension.js tools/vscode-bridge/README.md "$BR/extension/"
