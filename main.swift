@@ -234,6 +234,23 @@ func tabIsAsking(_ contents: String) -> Bool {
     return lines.indices.contains { $0 != i && abs($0 - i) <= 6 && lines[$0].range(of: "^\\s*\\d+\\.\\s", options: .regularExpression) != nil }
 }
 
+/// True for what a stray tap or a cough turns into: nothing but filler sounds or a lone letter. Sending it would only
+/// start a pointless turn ("Only \"I\" came through").
+func fillerOnly(_ text: String) -> Bool {
+    let fillers: Set<String> = ["uh", "um", "umm", "uhm", "hmm", "hm", "mm", "mhm", "ah", "oh", "er", "erm", "eh", "i", "a", "the", "and", "so"]
+    let words = text.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+    return words.isEmpty || (words.count <= 2 && words.allSatisfy(fillers.contains))
+}
+
+/// Asked again right before any text or Return goes in: the checks at the top of deliver can be seconds old by then
+/// (macOS's permission question, a slow screen read). Nil means go ahead.
+func notSafeNow(_ s: CSession) -> Delivery? {
+    guard let st = processStates([s.pid])[s.pid], isClaude(st.comm) else { return .gone }
+    guard st.stat.contains("+"), !st.stat.contains("T") else { return .paused }
+    if sessionWaiting(s.pid) { return .asking }
+    return nil
+}
+
 /// Types the text into the Terminal tab where that session runs, and presses Return.
 /// The session is checked again first: if Claude is paused or gone, the tab is showing a shell, and typing there would run the words as a command.
 func deliver(_ text: String, to s: CSession) -> Delivery {
@@ -277,6 +294,8 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     let shownTail = NSAppleScript(source: readSrc)?.executeAndReturnError(&readErr).stringValue
     vlog("read tab tail: \(Int(Date().timeIntervalSince(t0) * 1000)) ms\(readErr == nil ? "" : " (failed, sending anyway)")")
     if let shownTail, shownTail != "notab", tabIsAsking(shownTail) { return .asking }
+    if readErr != nil, transcriptMidStep(s.id) { return .midStep }      // couldn't see the screen: don't type into a step that may be asking
+    if let no = notSafeNow(s) { return no }
     let src = """
     with timeout of 8 seconds
       tell application "Terminal"
@@ -305,7 +324,7 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     // Look at the prompt a moment later; while the words are still sitting in it, press Return again on its own.
     for attempt in 1...3 {
         Thread.sleep(forTimeInterval: attempt == 1 ? 0.4 : 0.6)
-        guard !sessionWaiting(s.pid), let shown = readTabTail(s.tty), inputStillPending(shown, text) else { break }
+        guard notSafeNow(s) == nil, let shown = readTabTail(s.tty), inputStillPending(shown, text) else { break }
         vlog("words still in the prompt (attempt \(attempt)), pressing Return")
         pressReturn(s.tty)
     }
@@ -433,23 +452,28 @@ func deliverITerm(_ text: String, to s: CSession) -> Delivery {
     if perm == -1744 { perm = automationPermission("com.googlecode.iterm2", ask: true) }      // first time: macOS asks
     if perm == -1743 { return .notAllowed }
     if let tail = itermTail(s.tty), tabIsAsking(tail) { return .asking }
+    if let no = notSafeNow(s) { return no }
     let (r, code) = runAppleScript(itermScript(s.tty, "write text \(appleScriptString(text)) newline no"))
     if code != 0 { return scriptFailure(code, "iTerm2") }
     guard r == "ok" else { return .noTab }
     // Return on its own, a moment later, so Claude Code does not take it as part of a paste
     Thread.sleep(forTimeInterval: 0.3)
+    // the same checks again before Return: a question that appeared in that moment would take Return as "Yes"
+    if notSafeNow(s) != nil || (itermTail(s.tty).map(tabIsAsking) ?? false) {
+        vlog("iTerm2: a question appeared before Return, leaving the words in the prompt"); return .sent
+    }
     _ = runAppleScript(itermScript(s.tty, "write text \"\""))
     for attempt in 1...2 {
         Thread.sleep(forTimeInterval: 0.5)
-        guard !sessionWaiting(s.pid), let shown = itermTail(s.tty), inputStillPending(shown, text) else { break }
+        guard notSafeNow(s) == nil, let shown = itermTail(s.tty), inputStillPending(shown, text) else { break }
         vlog("iTerm2: words still in the prompt (attempt \(attempt)), pressing Return")
         _ = runAppleScript(itermScript(s.tty, "write text \"\""))
     }
     return .sent
 }
 
-/// Ghostty (1.3 and later) can be sent text and keys. 1.4 also reports each terminal's tty, which finds the exact tab;
-/// before that the terminal is found by its folder (and its title when several share a folder). It can't show what's on screen.
+/// Ghostty 1.4 and later: text and keys go to the terminal whose tty is this session's. Older versions give no tty, and VoiceKey
+/// won't guess a tab from its folder or title. Ghostty can't show what's on screen.
 func ghosttyRows() -> ([[String]], Int) {
     func list(_ withTTY: Bool) -> (String?, Int) {
         runAppleScript("""
@@ -482,14 +506,17 @@ func deliverGhostty(_ text: String, to s: CSession) -> Delivery {
     if code != 0 { return scriptFailure(code, "Ghostty") }
     vlog("Ghostty terminals: \(rows.count)")
     guard let tid = pickGhosttyTerminal(rows, tty: s.tty, cwd: s.cwd, name: s.name) else {
-        let want = (s.cwd as NSString).standardizingPath
-        return rows.contains { ($0[2] as NSString).standardizingPath == want } ? .ambiguous : .noTab
+        if !rows.isEmpty, rows.allSatisfy({ $0[1].isEmpty }) { return .failed("Update Ghostty to 1.4 or later: older versions don't say which tab is which, and VoiceKey won't guess.") }
+        return .noTab
     }
     let ref = "(first terminal whose id is \(appleScriptString(tid)))"
     func tell(_ cmd: String) -> Int { runAppleScript("with timeout of 5 seconds\ntell application id \"com.mitchellh.ghostty\" to \(cmd) to \(ref)\nend timeout").1 }
+    if let no = notSafeNow(s) { return no }
+    if transcriptMidStep(s.id) { return .midStep }
     let c = tell("input text \(appleScriptString(text))")
     if c != 0 { return scriptFailure(c, "Ghostty") }
     Thread.sleep(forTimeInterval: 0.25)
+    if notSafeNow(s) != nil || transcriptMidStep(s.id) { vlog("Ghostty: Claude changed state before Return, leaving the words in the prompt"); return .sent }
     _ = tell("send key \"enter\"")
     confirmSent(s, text) { _ = tell("send key \"enter\"") }
     return .sent
@@ -498,12 +525,10 @@ func deliverGhostty(_ text: String, to s: CSession) -> Delivery {
 /// or the one whose title has the session name. Nil when none or several fit.
 func pickGhosttyTerminal(_ rows: [[String]], tty: String, cwd: String, name: String) -> String? {
     let rows = rows.filter { $0.count >= 4 }
-    if !tty.isEmpty, let r = rows.first(where: { $0[1] == tty || "/dev/" + $0[1] == tty }) { return r[0] }
-    if rows.contains(where: { !$0[1].isEmpty }) { return nil }      // ttys are known and none is this session's
-    let want = (cwd as NSString).standardizingPath
-    var hits = rows.filter { ($0[2] as NSString).standardizingPath == want }
-    if hits.count > 1 { let named = hits.filter { !name.isEmpty && $0[3].localizedCaseInsensitiveContains(name) }; if named.count == 1 { hits = named } }
-    return hits.count == 1 ? hits[0][0] : nil
+    // Only the tty is certain. Matching by folder or title can land on a plain shell in the same folder, where the words
+    // would run as a command, so without a tty (Ghostty before 1.4) VoiceKey does not guess.
+    guard !tty.isEmpty, let r = rows.first(where: { !$0[1].isEmpty && ($0[1] == tty || "/dev/" + $0[1] == tty) }) else { return nil }
+    return r[0]
 }
 
 /// VS Code and Cursor: a small extension (VoiceKey Bridge) listens on a socket in VoiceKey's folder and types into
@@ -548,8 +573,10 @@ func deliverBridge(_ text: String, to s: CSession) -> Delivery {
     for sk in bridgeSockets() where bridgeCall(sk, ["op": "find", "pids": pids])?["ok"] as? Bool == true { mine = sk; break }
     guard let sk = mine else { return .noBridge }
     if transcriptMidStep(s.id) { return .midStep }
+    if let no = notSafeNow(s) { return no }
     guard bridgeCall(sk, ["op": "type", "pids": pids, "text": text])?["ok"] as? Bool == true else { return .failed("\(s.host.name) did not answer.") }
     Thread.sleep(forTimeInterval: 0.3)
+    if notSafeNow(s) != nil || transcriptMidStep(s.id) { vlog("\(s.host.name): Claude changed state before Return, leaving the words in the prompt"); return .sent }
     _ = bridgeCall(sk, ["op": "enter", "pids": pids])
     confirmSent(s, text) { _ = bridgeCall(sk, ["op": "enter", "pids": pids]) }
     return .sent
@@ -589,10 +616,20 @@ func probe(_ text: String) -> String {
     String(text.prefix(30)).replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 /// Claude Code's own word for it: "waiting" while it shows a permission question or a picker (waitingFor says which).
-func sessionWaiting(_ pid: Int32) -> Bool { sessionStatus(pid) == "waiting" }
-func sessionStatus(_ pid: Int32) -> String {
+/// A session file caught half-written (it is rewritten the moment the status flips) counts as waiting: safe side.
+func sessionWaiting(_ pid: Int32) -> Bool {
+    for i in 0..<3 {
+        if let st = readSessionStatus(pid) { return st == "waiting" }
+        if i < 2 { Thread.sleep(forTimeInterval: 0.05) }
+    }
+    vlog("session file for \(pid) unreadable, treating it as asking")
+    return true
+}
+func sessionStatus(_ pid: Int32) -> String { readSessionStatus(pid) ?? "" }
+/// Nil when the file can't be read or parsed; "" when it has no status field (older Claude Code).
+func readSessionStatus(_ pid: Int32) -> String? {
     guard let d = FileManager.default.contents(atPath: claudeDir.appendingPathComponent("sessions/\(pid).json").path), d.count < 1_000_000,
-          let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "" }
+          let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
     return j["status"] as? String ?? ""
 }
 func sessionBusy(_ pid: Int32) -> Bool {
@@ -793,9 +830,10 @@ final class Listen {
         }
         do { try await analyzer.start(inputSequence: stream) } catch { vlog("analyzer start failed: \(error.localizedDescription)"); return false }
         lock.lock(); self.analyzer = analyzer; self.cont = cont; self.target = format
-        let waiting = early; early = []; let wasClosed = closed; lock.unlock()
+        let waiting = early; early = []; let wasClosed = closed
+        if !wasClosed { waiting.forEach(push) }      // under the lock, so newer audio can't get ahead of the early buffers
+        lock.unlock()
         if wasClosed { cont.finish(); return true }       // stopped before the recognizer was ready: nothing to keep running
-        waiting.forEach(feed)
         return true
     }
 
@@ -805,7 +843,12 @@ final class Listen {
         guard !closed else { return }
         buffers += 1; if buffers == 1 { inFormat = "\(buffer.format.sampleRate) Hz \(buffer.format.channelCount) ch" }
         if let ch = buffer.floatChannelData?[0] { var p: Float = 0; for i in 0..<Int(buffer.frameLength) { p = max(p, abs(ch[i])) }; peak = max(peak * 0.9, p); top = max(top, p) }
-        guard let cont, let target else { if early.count < 600 { early.append(buffer) }; return }
+        guard cont != nil, target != nil else { if early.count < 600 { early.append(buffer) }; return }
+        push(buffer)
+    }
+    /// Converts and hands one buffer to the recognizer. The lock must be held.
+    private func push(_ buffer: AVAudioPCMBuffer) {
+        guard let cont, let target else { return }
         if buffer.format == target { cont.yield(AnalyzerInput(buffer: buffer)); return }
         if converter == nil || converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
         guard let converter else { return }
@@ -1404,7 +1447,7 @@ struct SetupView: View {
                     .frame(width: 34, height: 34).background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Set up VoiceKey").font(tf(18, .bold))
-                    Text("Talk to any Claude Code session. Everything stays on this Mac.").font(tf(12)).foregroundStyle(.secondary)
+                    Text("Speak to any Claude Code session. Everything stays on this Mac.").font(tf(12)).foregroundStyle(.secondary)
                 }
             }
             VStack(alignment: .leading, spacing: 14) {
@@ -1416,7 +1459,7 @@ struct SetupView: View {
             HStack(spacing: 10) {
                 Text(hotkeyLabel).font(.system(size: 13, weight: .semibold, design: .rounded)).padding(.horizontal, 9).padding(.vertical, 5)
                     .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("Tap to start, tap again to send. Or hold, talk, let go. Esc cancels.").font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("Tap to start, tap again to send. Or hold, speak, let go. Esc cancels.").font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
                 Circle().fill(setup.claudeOpen > 0 ? Color.green : Color.orange).frame(width: 7, height: 7)
@@ -1479,7 +1522,7 @@ final class Prefs: ObservableObject {
                 switch automationPermission(b, ask: false) {
                 case noErr: return ("Allowed", true, nil)
                 case -1743: return ("Turned off in System Settings", false, "Open Settings")
-                default: return ("macOS asks the first time you talk to it", true, nil)
+                default: return ("macOS asks the first time you speak to it", true, nil)
                 }
             }
             var rows: [TermRow] = []
@@ -1488,7 +1531,7 @@ final class Prefs: ObservableObject {
             else { rows.append(TermRow(name: "iTerm2", state: "Not installed", good: false)) }
             if let g = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") {
                 let v = (Bundle(url: g)?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
-                if v.compare("1.3", options: .numeric) == .orderedAscending { rows.append(TermRow(name: "Ghostty", state: "Needs Ghostty 1.3 or later (you have \(v))", good: false)) }
+                if v.compare("1.4", options: .numeric) == .orderedAscending { rows.append(TermRow(name: "Ghostty", state: "Needs Ghostty 1.4 or later (you have \(v))", good: false)) }
                 else { let p = perm("com.mitchellh.ghostty"); rows.append(TermRow(name: "Ghostty", state: p.0, good: p.1, action: p.2)) }
             } else { rows.append(TermRow(name: "Ghostty", state: "Not installed", good: false)) }
             for (name, host, ext) in [("VS Code", Host.vscode, ".vscode"), ("Cursor", Host.cursor, ".cursor")] {
@@ -1638,7 +1681,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     SettingsSection(title: "Shortcut") {
                         HStack(spacing: 10) {
-                            Text("Talk").font(tf(13, .medium))
+                            Text("Speak").font(tf(13, .medium))
                             Spacer()
                             if prefs.hotkey != "⌥Z" && !prefs.recording { Button("Reset", action: prefs.resetHotKey).controlSize(.small) }
                             Button(action: prefs.record) {
@@ -1650,8 +1693,8 @@ struct SettingsView: View {
                             }.buttonStyle(.plain)
                         }
                         Text(prefs.hotkeyNote.isEmpty ? "Click the shortcut to change it." : prefs.hotkeyNote).font(tf(12)).foregroundStyle(.secondary)
-                        SwitchRow(title: "Hold to talk", detail: "Hold, talk, let go to send. Tapping always works too.", on: $prefs.hold)
-                        SwitchRow(title: "Send when I stop talking", detail: "Off: the mic stays open until you tap again.", on: $prefs.autosend)
+                        SwitchRow(title: "Hold to speak", detail: "Hold, speak, let go to send. Tapping always works too.", on: $prefs.hold)
+                        SwitchRow(title: "Send when I stop speaking", detail: "Off: the mic stays open until you tap again.", on: $prefs.autosend)
                         HStack {                        // always there, so the window never changes size
                             Text("Pause of").font(tf(12)).foregroundStyle(.secondary)
                             Slider(value: $prefs.delay, in: 1.5...8, step: 0.5).controlSize(.small)
@@ -1932,6 +1975,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     }
     func pick(_ s: CSession) {
         pickedID = s.id; UserDefaults.standard.set(s.id, forKey: "pickedSession")
+        // the pick wins at once: words being spoken now go to it, and a reply still coming from the old one is let go
+        talkingToID = listening ? s.id : nil; stickyID = s.id
+        awaitedID = ""; awaitedMissingSince = nil; sentText = ""
         vlog("picked \(s.name) (\(s.id.prefix(8)))")
         rebuildSessionMenu(); render()
         hud.chat.msgs = []; tail = nil; tailID = ""; awaiting = false; hud.chat.working = false; hud.chat.note = ""
@@ -2093,7 +2139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
                 self.silentUntil = Date().addingTimeInterval(900)
                 self.hud.note("\(self.mic.device?.name ?? "That mic") gave no sound, so I'm using the \(builtIn.name). Go ahead.", hideAfter: 5)
                 self.watchForSilence(l)      // and look again: if the Mac's own mic is silent too, say so
-            } catch { vlog("fallback mic failed: \(error.localizedDescription)") }
+            } catch {
+                vlog("fallback mic failed: \(error.localizedDescription)")
+                self.cancelListening("No microphone would start. Check System Settings → Sound → Input.")
+            }
         }
     }
 
@@ -2135,6 +2184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             let now = String(l.done.dropFirst(min(self.sentSoFar, l.done.count))).trimmingCharacters(in: .whitespaces)
             guard !now.isEmpty else { return }
             self.sentSoFar = l.done.count
+            if fillerOnly(now) { vlog("auto-send skipped a filler-only result"); self.hud.chat.msgs.removeAll { $0.state == .live }; return }
             self.send(now)
         }
         autoSend = work
@@ -2148,7 +2198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     }
 
     func stopListening() {
-        guard let l = listen else { listening = false; render(); return }
+        guard let l = listen else { mic.stop(); listening = false; hud.chat.listening = false; setEscape(false); render(); return }
         busyToggle = true; listening = false; autoSend?.cancel(); levelTimer?.invalidate(); hud.chat.meter.level = 0; hud.chat.listening = false
         mic.stop(); setEscape(false); render()
         stopToken += 1; let token = stopToken
@@ -2158,8 +2208,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         Task {
             let all = await l.finish()
             await MainActor.run {
+                guard self.listen === l else { vlog("an old stop finished after a new listen began, ignored"); return }
                 self.listen = nil; self.busyToggle = false
-                let rest = String(all.dropFirst(min(already, all.count))).trimmingCharacters(in: .whitespaces)
+                var rest = String(all.dropFirst(min(already, all.count))).trimmingCharacters(in: .whitespaces)
+                // under ~0.4 s of audio, or only "uh"/"I": a bumped key or a noise, not something to send
+                if !rest.isEmpty, l.buffers < 4 || fillerOnly(rest) { vlog("dropped a stray \(rest.count)-character result (\(l.buffers) buffers)"); rest = "" }
                 vlog("heard (\(self.mic.device?.name ?? "system mic"), \(l.buffers) buffers, \(l.inFormat), loudest \(String(format: "%.4f", l.top))): \(said(rest))")
                 if rest.isEmpty {
                     if !self.awaiting { self.talkingToID = nil }
@@ -2180,7 +2233,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         guard !text.isEmpty else { hud.chat.msgs.removeAll { $0.state == .live }; return }
         let i = hud.chat.msgs.lastIndex(where: { $0.state == .live }) ?? { hud.chat.msgs.append(Msg(role: .me, text: text)); return hud.chat.msgs.count - 1 }()
         hud.chat.msgs[i].text = text; hud.chat.msgs[i].state = .sending
-        guard let t = target else { hud.chat.msgs[i].state = .failed; fail("No Claude session is open in Terminal.", text); return }
+        // Words go to the session they were spoken to, never quietly to another one. If it's missing, look once more
+        // (a scan can catch a session file half-written) before giving up.
+        var chosen: CSession? = target
+        if let id = talkingToID, chosen?.id != id {
+            sessions = scanSessions()
+            chosen = sessions.first { $0.id == id }
+            if chosen == nil { hud.chat.msgs[i].state = .failed; talkingToID = nil; fail("That Claude session isn't open anymore, so nothing was sent.", text); return }
+        }
+        guard let t = chosen else { hud.chat.msgs[i].state = .failed; fail("No Claude session is open.", text); return }
         // start reading the transcript from where it ends now, so only what comes after these words is shown
         if tailID != t.id || tail == nil { tail = transcriptURL(t.id).map { Tail(url: $0, fromEnd: true) }; tailID = t.id } else { drain() }
         let id = hud.chat.msgs[i].id
@@ -2188,8 +2249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         sentText = text; echoSeen = false; lastReply = ""; replySinceSend = ""; sentAt = Date(); awaitedID = t.id; awaitedMissingSince = nil
         // still not typed after a few seconds: macOS is almost certainly holding it behind its permission question
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.hud.chat.msgs.first(where: { $0.id == id })?.state == .sending else { return }
-            self.hud.note("Waiting for macOS: click Allow on \"VoiceKey wants to control Terminal\". Your words will go through right after.", hideAfter: 60)
+            guard let self, self.hud.chat.msgs.first(where: { $0.id == id })?.state == .sending, t.host != .vscode, t.host != .cursor else { return }
+            let bundle = t.host == .terminal ? "com.apple.Terminal" : t.host == .iterm ? "com.googlecode.iterm2" : "com.mitchellh.ghostty"
+            guard automationPermission(bundle, ask: false) == -1744 else { return }
+            self.hud.note("Waiting for macOS: click Allow on \"VoiceKey wants to control \(t.host.name)\". Your words will go through right after.", hideAfter: 60)
         }
         deliverAsync(text, to: t) { [weak self] result, ms in
             guard let self else { return }
@@ -2276,7 +2339,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         guard let t = found else { return }
         if tailID != t.id || tail == nil {
             guard let url = transcriptURL(t.id) else { return }      // a brand-new session has no transcript until its first prompt
-            tail = Tail(url: url, fromEnd: !awaiting); tailID = t.id
+            // from the start only for a new transcript (it appeared after the words were sent); never re-read a long one
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+            tail = Tail(url: url, fromEnd: !awaiting || size > 2_000_000); tailID = t.id
         }
         drain()
         guard awaiting else { return }
@@ -2295,7 +2360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             awaiting = false; hud.chat.working = false; hud.chat.activity = ""; if !listening { talkingToID = nil }
             vlog("reply done after \(String(format: "%.1f", waited)) s (\(lastReply.count) chars)")
             if !listening { hud.header(t.name.uppercased(), .secondary); hud.show(hideAfter: 14) }
-            if speak, !lastReply.isEmpty { say(lastReply, id: lastReplyID) }
+            if speak, !lastReply.isEmpty, !listening { say(lastReply, id: lastReplyID) }
         }
     }
 
@@ -2311,6 +2376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     /// Reads a reply aloud in the Mac's own voice (System Settings → Accessibility → Spoken Content), lighting up the words as they are said.
     func say(_ text: String, id: UUID?) {
         stopSpeaking()
+        guard !listening else { return }      // the mic would hear it and send Claude's own words back
         let spoken = speechText(text)
         let synth = NSSpeechSynthesizer(); synth.delegate = self
         hud.chat.speakingID = id; hud.chat.spokenUpTo = 0
@@ -2488,6 +2554,12 @@ func selfTest() -> Int32 {
     check("name: direction override removed", !displayName("abc\u{202E}def").unicodeScalars.contains { $0.value == 0x202E })
     check("name: long name cut to 60", displayName(String(repeating: "word ", count: 50)).count == 60)
     check("name: only spaces becomes New session", parseSession(Data(#"{"pid":12,"sessionId":"x","name":" \n "}"#.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude", args: "claude")])?.name == "New session")
+    check("ghostty: a shell in the same folder is never picked", pickGhosttyTerminal([["sh", "ttys002", "/x/api", "~/x/api"], ["cl", "ttys003", "/x/api", "✳ api"]], tty: "/dev/ttys003", cwd: "/x/api", name: "api") == "cl")
+    check("unreadable session file counts as asking", sessionWaiting(999_999_999 as Int32))
+    check("filler: lone I", fillerOnly("I")); check("filler: uh um", fillerOnly("Uh, um.")); check("filler: hmm", fillerOnly("Hmm?"))
+    check("filler: punctuation only", fillerOnly(" . "))
+    check("not filler: yes", !fillerOnly("yes")); check("not filler: hi", !fillerOnly("Hi")); check("not filler: continue", !fillerOnly("continue"))
+    check("not filler: I agree", !fillerOnly("I agree")); check("not filler: a short ask", !fillerOnly("run the tests"))
     check("claude is Claude", isClaude("claude") && isClaude("/Users/x/.local/bin/claude") && isClaude("node"))
     check("padded ps name is Claude", isClaude("   claude"))
     check("live sessions are found", processStates([getpid()])[getpid()]?.comm.first?.isWhitespace == false)
@@ -2546,8 +2618,8 @@ func selfTest() -> Int32 {
     check("shell pid recorded", parseSession(js(10), states: states, tree: [10: (9, "zsh"), 9: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty")])?.shellPid == 9)
     // Ghostty: one terminal per folder, or the one whose title has the session name
     let rows = [["1", "", "/x/proj", "zsh"], ["2", "", "/x/other", "zsh"], ["3", "", "/x/two", "✳ Fix login"], ["4", "", "/x/two", "zsh"], ["5", "", "/x/three", "a"], ["6", "", "/x/three/", "b"]]
-    check("ghostty single folder match", pickGhosttyTerminal(rows, tty: "/dev/ttys009", cwd: "/x/proj", name: "N") == "1")
-    check("ghostty title breaks a tie", pickGhosttyTerminal(rows, tty: "", cwd: "/x/two", name: "Fix login") == "3")
+    check("ghostty without ttys never guesses by folder", pickGhosttyTerminal(rows, tty: "/dev/ttys009", cwd: "/x/proj", name: "N") == nil)
+    check("ghostty without ttys never guesses by title", pickGhosttyTerminal(rows, tty: "", cwd: "/x/two", name: "Fix login") == nil)
     check("ghostty unresolved tie refuses", pickGhosttyTerminal(rows, tty: "", cwd: "/x/three", name: "Q") == nil)
     check("ghostty no match", pickGhosttyTerminal(rows, tty: "", cwd: "/nope", name: "N") == nil)
     let trows = [["A", "/dev/ttys004", "/x/two", "zsh"], ["B", "/dev/ttys007", "/x/two", "zsh"]]

@@ -4,7 +4,7 @@
 
 <h1 align="center">VoiceKey</h1>
 
-<p align="center"><b>Talk to Claude Code like you're texting a friend.</b><br>
+<p align="center"><b>Speak to Claude Code like you're texting a friend.</b><br>
 Press <kbd>⌥ Z</kbd> anywhere on your Mac, say what you want, press it again. Your words go straight into your Claude Code session, and the reply comes back as a message in the corner of your screen. Everything runs on your Mac.</p>
 
 <p align="center">
@@ -18,18 +18,18 @@ Press <kbd>⌥ Z</kbd> anywhere on your Mac, say what you want, press it again. 
   <a href="../../releases/latest"><b>Download the latest release</b></a>
 </p>
 
-![VoiceKey: press Option+Z, talk, and read Claude's reply in a glass thread](docs/banner.png)
+![VoiceKey: press Option+Z, speak, and read (or hear) Claude's reply in a glass thread](docs/banner.png)
 
 <p align="center"><img src="docs/thread.png" width="760" alt="Listening, Claude working, and the reply"></p>
 
 ## Why
 
-Claude Code lives in a terminal. When you're reading docs, looking at a design, or walking around thinking, switching back to type a prompt breaks the flow. VoiceKey lets you talk to the session from wherever you are and read the answer without leaving what you're doing.
+Claude Code lives in a terminal. When you're reading docs, looking at a design, or walking around thinking, switching back to type a prompt breaks the flow. VoiceKey lets you speak to the session from wherever you are and read (or hear) the answer without leaving what you're doing.
 
 ## What it does
 
-- **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, talk, and let go. <kbd>Esc</kbd> cancels. Change the shortcut in Settings.
-- **Works where you run Claude.** Terminal, iTerm2, Ghostty (1.3 or later), VS Code and Cursor.
+- **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, speak, and let go. <kbd>Esc</kbd> cancels. Change the shortcut in Settings.
+- **Works where you run Claude.** Terminal, iTerm2, Ghostty (1.4 or later), VS Code and Cursor.
 - **Pick which session hears you.** The menu-bar icon lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
 - **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Hover it to scroll back.
 - **Optional voice.** Turn on *Speak replies out loud* and replies are read in your Mac's voice, with the words lighting up as they're spoken. Off by default, every launch. <kbd>⌥ Z</kbd> or <kbd>Esc</kbd> stops it.
@@ -42,7 +42,7 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 2. Drag **VoiceKey.app** into **Applications**.
 3. Open it. This build isn't notarized by Apple yet, so the first time macOS will refuse. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**. (Or run `xattr -dr com.apple.quarantine /Applications/VoiceKey.app` once.)
 4. The setup window walks you through three permissions: the microphone, Apple's speech model, and typing into Terminal.
-5. Start Claude Code (`claude`), press <kbd>⌥ Z</kbd>, and talk.
+5. Start Claude Code (`claude`), press <kbd>⌥ Z</kbd>, and speak.
 
 Using VS Code or Cursor? Open **Settings → Terminals** and click **Install** next to it. That adds the small VoiceKey Bridge extension, which is how VoiceKey types into the editor's terminal. iTerm2 and Ghostty need nothing extra: macOS asks once if VoiceKey may control them.
 
@@ -52,13 +52,13 @@ Turn on **Open at Login** in the menu if you want it there every time.
 
 - macOS 26 (Tahoe) or later. VoiceKey uses Apple's new on-device `SpeechAnalyzer` and Liquid Glass.
 - Claude Code, a recent version (VoiceKey reads its session list in `~/.claude/sessions`).
-- Claude running in Terminal, iTerm2, Ghostty 1.3+, VS Code or Cursor (with the bridge). Other apps, like Warp, aren't supported yet. VoiceKey tells you when a session runs somewhere else and puts your words on the clipboard.
+- Claude running in Terminal, iTerm2, Ghostty 1.4+, VS Code or Cursor (with the bridge). Other apps, like Warp, aren't supported yet. VoiceKey tells you when a session runs somewhere else and puts your words on the clipboard.
 
 ## Settings
 
 The menu-bar menu has which session hears you, start listening, keep the conversation open, speak replies, microphone, and open at login.
 
-**Settings…** (<kbd>⌘ ,</kbd> in the menu) has the shortcut (click it and press a new one), hold to talk, sending automatically after a pause, which terminals are ready, the rounded font, and word logging.
+**Settings…** (<kbd>⌘ ,</kbd> in the menu) has the shortcut (click it and press a new one), hold to speak, sending automatically after a pause, which terminals are ready, the rounded font, and word logging.
 
 A few extras live in `defaults`:
 
@@ -105,9 +105,32 @@ cd voicekey
 
 `./build.sh` alone builds `dist/VoiceKey.app`; `./build.sh release` builds a universal app and zips it. Needs Xcode 26 command-line tools. `VoiceKey --selftest` runs the logic tests on their own.
 
+## FAQ
+
+**How do I talk to Claude Code with my voice on a Mac?**
+Install VoiceKey, start Claude Code in your terminal (`claude`), press <kbd>⌥ Z</kbd>, speak, and press it again. Your words are typed into the session and sent; the reply appears in VoiceKey's thread.
+
+**Does Claude Code have voice input built in?**
+Claude Code has its own dictation for the prompt you're typing in ([docs](https://code.claude.com/docs/en/voice-dictation)). VoiceKey works from any app, without switching to the terminal first, lets you pick which of several open sessions hears you, and shows (or reads) the reply where you are.
+
+**Is my voice sent anywhere?**
+No. Recognition runs on your Mac with Apple's on-device `SpeechAnalyzer`. VoiceKey has no server and no account. What you say goes only into the Claude Code session you picked, the same as if you had typed it.
+
+**Can it approve a permission prompt by accident?**
+It refuses to type while Claude Code is asking a question (it checks Claude Code's own "waiting" status and what the tab shows) and tells you to answer it first. It also strips a leading `!` or `/`, so speech can't run a shell or slash command.
+
+**Which terminals work?**
+Terminal, iTerm2, Ghostty 1.4 or later, VS Code and Cursor (with the bundled VoiceKey Bridge extension, installed from Settings). Not yet: Warp, and sessions inside tmux or screen.
+
+**Does it work with several Claude Code sessions?**
+Yes. The menu-bar menu lists every open session by name, with whether it's working, idle or asking you something, and which app it's in. Pick one, or let VoiceKey use the one you used last.
+
+**Windows or Linux?**
+Not yet. VoiceKey is a native macOS 26 app.
+
 ## Known limits
 
-- Warp and other terminals aren't supported yet.
+- Warp and other terminals aren't supported yet, and neither are sessions inside tmux or screen (the menu says so).
 - In VS Code and Cursor, VoiceKey types into the editor's built-in terminal. Cursor's Agents window has no terminal, and Cursor has had less testing than VS Code.
 - The bridge works in Restricted Mode, but not in remote windows (SSH, containers): Claude runs on another machine there.
 - In Ghostty, two tabs in the same folder with the same title can't be told apart; VoiceKey says so and copies your words.
