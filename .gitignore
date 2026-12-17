@@ -1,0 +1,9 @@
+dist/
+backup-v1/
+*.bak*
+.sign-identity
+ROADMAP.md
+fonts-compare.png
+brand/
+CLAUDE.md
+.DS_Store

@@ -1,0 +1,1792 @@
+// VoiceKey 2: talk to a Claude Code session from anywhere.
+// Option+Z starts the microphone; Option+Z again stops it and sends what was said. The words are typed into the
+// Terminal tab of the chosen Claude session as a normal prompt, so Claude answers in the terminal as usual.
+// A small thread at the top right shows the words and Claude's reply as message bubbles.
+// Nothing is spoken unless "Speak replies out loud" is switched on in the menu (off at every launch).
+import AppKit
+import AVFoundation
+import Carbon.HIToolbox
+import Combine
+import CoreAudio
+import Speech
+import ServiceManagement
+import SwiftUI
+
+// MARK: - log
+
+let home = FileManager.default.homeDirectoryForCurrentUser
+let logURL = home.appendingPathComponent("Library/Logs/VoiceKey.log")
+let stamp: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss.SSS"; return f }()
+let logLock = NSLock()
+/// The log never holds what you said or what Claude answered, only lengths and timings, unless you ask for it with
+///   defaults write com.jeremiahsleman.voicekey logWords -bool true
+let logWords = UserDefaults.standard.bool(forKey: "logWords")
+/// The language to listen in: the Mac's own when the on-device recognizer supports it, else US English.
+var speechLocale = Locale(identifier: "en-US")
+func said(_ t: String) -> String { logWords ? t : "(\(t.count) characters)" }
+/// One line to ~/Library/Logs/VoiceKey.log (kept under 1 MB).
+func vlog(_ text: String) {
+    logLock.lock(); defer { logLock.unlock() }
+    let line = "\(stamp.string(from: Date())) \(text.prefix(600))\n"
+    if let size = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? Int, size > 1_000_000 { try? FileManager.default.removeItem(at: logURL) }
+    if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+    else { try? line.data(using: .utf8)!.write(to: logURL) }
+}
+
+// MARK: - Claude sessions (read from Claude Code's own registry, ~/.claude/sessions/<pid>.json)
+
+/// Claude Code's folder. Apps opened from the Dock don't see shell variables, so CLAUDE_CONFIG_DIR can also be given with
+///   defaults write com.jeremiahsleman.voicekey claudeDir /path/to/folder
+let claudeDir: URL = {
+    if let d = UserDefaults.standard.string(forKey: "claudeDir"), !d.isEmpty { return URL(fileURLWithPath: (d as NSString).expandingTildeInPath) }
+    if let d = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"], !d.isEmpty { return URL(fileURLWithPath: d) }
+    return home.appendingPathComponent(".claude")
+}()
+
+struct CSession: Equatable {
+    let pid: Int32, id: String, name: String, cwd: String, status: String
+    let tty: String          // "/dev/ttys002", or "" when it has no terminal
+    let foreground: Bool     // Claude is the program reading the keyboard in that tab
+    let stopped: Bool        // paused with Ctrl+Z
+    let updated: Double
+    var deliverable: Bool { !tty.isEmpty && foreground && !stopped }
+    var folder: String { cwd == home.path ? "" : (cwd as NSString).lastPathComponent }
+    var state: String { stopped ? "paused (type fg in its tab)" : (!deliverable ? "not in a Terminal tab" : (status == "busy" ? "working" : "idle")) }
+}
+
+func run(_ path: String, _ args: [String]) -> String {
+    let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+    let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+    do { try p.run() } catch { return "" }
+    let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+    return String(data: data, encoding: .utf8) ?? ""
+}
+
+typealias PState = (tty: String, stat: String, comm: String)
+
+/// pid -> (tty, stat, program) for the given pids, from one ps call. A pid that is gone is absent.
+func processStates(_ pids: [Int32]) -> [Int32: PState] {
+    guard !pids.isEmpty else { return [:] }
+    var map: [Int32: PState] = [:]
+    for line in run("/bin/ps", ["-o", "pid=,tty=,stat=,comm=", "-p", pids.map(String.init).joined(separator: ",")]).split(separator: "\n") {
+        let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+        guard f.count >= 4, let pid = Int32(f[0]) else { continue }
+        map[pid] = (String(f[1]), String(f[2]), String(f[3]))
+    }
+    return map
+}
+
+func isClaude(_ comm: String) -> Bool { let c = comm.lowercased(); return c.contains("claude") || c.hasSuffix("node") }
+
+func parseSession(_ data: Data, states: [Int32: PState]) -> CSession? {
+    guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pidN = j["pid"] as? Int, let id = j["sessionId"] as? String else { return nil }
+    let pid = Int32(pidN)
+    // the pid must be alive AND still be Claude: a pid can be handed to another program after Claude exits
+    guard let st = states[pid], isClaude(st.comm) else { return nil }
+    var name = (j["name"] as? String) ?? ""
+    if name.isEmpty || (j["nameSource"] as? String) == "derived" { name = "New session" }
+    let tty = st.tty.hasPrefix("tty") ? "/dev/" + st.tty : ""
+    return CSession(pid: pid, id: id, name: name, cwd: (j["cwd"] as? String) ?? "", status: (j["status"] as? String) ?? "idle",
+                    tty: tty, foreground: st.stat.contains("+"), stopped: st.stat.contains("T"), updated: (j["updatedAt"] as? Double) ?? 0)
+}
+
+func scanSessions() -> [CSession] {
+    let dir = claudeDir.appendingPathComponent("sessions")
+    let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".json") }
+    let datas = files.compactMap { try? Data(contentsOf: dir.appendingPathComponent($0)) }
+    let states = processStates(files.compactMap { Int32($0.dropLast(5)) })
+    return datas.compactMap { parseSession($0, states: states) }.sorted { ($0.deliverable ? 1 : 0, $0.updated) > ($1.deliverable ? 1 : 0, $1.updated) }
+}
+
+// MARK: - sending words to a session
+
+/// What is safe to type into Claude's prompt: one line, no control characters, and no leading character that Claude Code
+/// treats as a command ("!" runs a shell command, "/" a slash command, "#" writes memory, "@" opens a file picker).
+func sanitize(_ raw: String) -> String {
+    var s = String(String.UnicodeScalarView(raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) ? " " : $0 }))
+    while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
+    s = s.trimmingCharacters(in: .whitespaces)
+    while let c = s.first, "!/#@&$\\-~`|;<> ".contains(c) { s.removeFirst() }
+    return String(s.prefix(4000))
+}
+
+func appleScriptString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+
+enum Delivery: Equatable { case sent, paused, asking, noTab, notAllowed, gone, failed(String) }
+
+/// True when the bottom of a Claude tab shows a question with choices (a permission prompt, a picker).
+/// Typing there would not be a message: Return would pick whatever choice is highlighted.
+func tabIsAsking(_ contents: String) -> Bool {
+    let tail = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).joined(separator: "\n")
+    if tail.contains("Esc to cancel") || tail.contains("Enter to select") || tail.contains("Enter to confirm") || tail.contains("(y/n)") || tail.contains("[y/N]") || tail.contains("[Y/n]") { return true }
+    return tail.range(of: "❯\\s*\\d+\\.\\s", options: .regularExpression) != nil
+}
+
+/// Types the text into the Terminal tab where that session runs, and presses Return.
+/// The session is checked again first: if Claude is paused or gone, the tab is showing a shell, and typing there would run the words as a command.
+func deliver(_ text: String, to s: CSession) -> Delivery {
+    guard let st = processStates([s.pid])[s.pid], isClaude(st.comm) else { return .gone }
+    guard st.stat.contains("+"), !st.stat.contains("T") else { return .paused }
+    guard st.tty.hasPrefix("tty"), "/dev/" + st.tty == s.tty else { return .noTab }
+    // not allowed yet (or macOS is still showing its question): say so now instead of waiting behind the dialog
+    let perm = terminalPermission(ask: false)
+    if perm == -1743 || perm == -1744 { return .notAllowed }
+    // look at the bottom of the tab first. A slow or failed read never blocks sending (it is logged); a visible question does.
+    let readSrc = """
+    with timeout of 3 seconds
+      tell application "Terminal"
+        repeat with w in windows
+          repeat with t in tabs of w
+            if tty of t is \(appleScriptString(s.tty)) then
+              set shown to history of t
+              set n to count of paragraphs of shown
+              set firstLine to n - 18
+              if firstLine < 1 then set firstLine to 1
+              set AppleScript's text item delimiters to linefeed
+              set tailText to (paragraphs firstLine thru n of shown) as text
+              set AppleScript's text item delimiters to ""
+              return tailText
+            end if
+          end repeat
+        end repeat
+        return "notab"
+      end tell
+    end timeout
+    """
+    let t0 = Date(); var readErr: NSDictionary?
+    let shownTail = NSAppleScript(source: readSrc)?.executeAndReturnError(&readErr).stringValue
+    vlog("read tab tail: \(Int(Date().timeIntervalSince(t0) * 1000)) ms\(readErr == nil ? "" : " (failed, sending anyway)")")
+    if let shownTail, shownTail != "notab", tabIsAsking(shownTail) { return .asking }
+    let src = """
+    with timeout of 8 seconds
+      tell application "Terminal"
+        repeat with w in windows
+          repeat with t in tabs of w
+            if tty of t is \(appleScriptString(s.tty)) then
+              do script \(appleScriptString(text)) in t
+              return "ok"
+            end if
+          end repeat
+        end repeat
+        return "notab"
+      end tell
+    end timeout
+    """
+    var err: NSDictionary?
+    let out = NSAppleScript(source: src)?.executeAndReturnError(&err)
+    if let err {
+        let code = err[NSAppleScript.errorNumber] as? Int ?? 0
+        vlog("deliver error \(code): \(err[NSAppleScript.errorMessage] ?? "")")
+        if code == -1712 { return .failed("Terminal did not answer (is the screen locked?).") }
+        return code == -1743 ? .notAllowed : .failed("\(err[NSAppleScript.errorMessage] ?? "error \(code)")")
+    }
+    guard out?.stringValue == "ok" else { return .noTab }
+    // Claude Code treats a quick burst of typing as a paste, and then the Return that came with it is a new line, not "send".
+    // Look at the prompt a moment later; while the words are still sitting in it, press Return again on its own.
+    for attempt in 1...3 {
+        Thread.sleep(forTimeInterval: attempt == 1 ? 0.4 : 0.6)
+        guard let shown = readTabTail(s.tty), inputStillPending(shown, text) else { break }
+        vlog("words still in the prompt (attempt \(attempt)), pressing Return")
+        pressReturn(s.tty)
+    }
+    return .sent
+}
+
+/// The last lines of what the Terminal tab on `tty` shows, or nil when it cannot be read.
+func readTabTail(_ tty: String) -> String? {
+    let src = """
+    with timeout of 3 seconds
+      tell application "Terminal"
+        repeat with w in windows
+          repeat with t in tabs of w
+            if tty of t is \(appleScriptString(tty)) then
+              set shown to history of t
+              set n to count of paragraphs of shown
+              set firstLine to n - 18
+              if firstLine < 1 then set firstLine to 1
+              set AppleScript's text item delimiters to linefeed
+              set tailText to (paragraphs firstLine thru n of shown) as text
+              set AppleScript's text item delimiters to ""
+              return tailText
+            end if
+          end repeat
+        end repeat
+        return ""
+      end tell
+    end timeout
+    """
+    var e: NSDictionary?
+    let r = NSAppleScript(source: src)?.executeAndReturnError(&e).stringValue
+    return e == nil ? r : nil
+}
+
+/// One Return keypress in the tab, with nothing typed before it.
+func pressReturn(_ tty: String) {
+    let src = """
+    with timeout of 3 seconds
+      tell application "Terminal"
+        repeat with w in windows
+          repeat with t in tabs of w
+            if tty of t is \(appleScriptString(tty)) then do script "" in t
+          end repeat
+        end repeat
+      end tell
+    end timeout
+    """
+    var e: NSDictionary?; NSAppleScript(source: src)?.executeAndReturnError(&e)
+}
+
+/// True when the words are still in Claude's prompt box, not sent: the last prompt line on screen holds the start of them.
+func inputStillPending(_ shown: String, _ text: String) -> Bool {
+    let lines = shown.split(separator: "\n", omittingEmptySubsequences: true).map { $0.trimmingCharacters(in: .whitespaces) }
+    guard let last = lines.last(where: { $0.hasPrefix("❯") }) else { return false }
+    let words = String(text.prefix(28)).trimmingCharacters(in: .whitespaces)
+    return !words.isEmpty && last.contains(words)
+}
+
+/// Deliveries run one at a time, in order, off the main thread: macOS can hold the first one behind a permission dialog.
+let deliveryQueue = DispatchQueue(label: "voicekey.deliver")
+func deliverAsync(_ text: String, to s: CSession, done: @escaping (Delivery, Int) -> Void) {
+    deliveryQueue.async {
+        let t0 = Date(); let r = deliver(text, to: s); let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        DispatchQueue.main.async { done(r, ms) }
+    }
+}
+
+/// Ask macOS, once, to let VoiceKey type into Terminal, so the question appears at launch and not in the middle of a sentence.
+/// Returns noErr when allowed, -1743 when refused, -600 when Terminal is not running (nothing to ask yet).
+func terminalPermission(ask: Bool) -> OSStatus {
+    guard let d = NSAppleEventDescriptor(bundleIdentifier: "com.apple.Terminal").aeDesc else { return -1 }
+    return AEDeterminePermissionToAutomateTarget(d, typeWildCard, typeWildCard, ask)
+}
+
+// MARK: - reading Claude's replies from the session's transcript
+
+func transcriptURL(_ id: String) -> URL? {
+    let root = claudeDir.appendingPathComponent("projects")
+    for d in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
+        let f = root.appendingPathComponent(d).appendingPathComponent("\(id).jsonl")
+        if FileManager.default.fileExists(atPath: f.path) { return f }
+    }
+    return nil
+}
+
+enum Line: Equatable { case me(String), claude(String), tool(String) }
+
+/// One transcript line -> what it adds to the thread (the user's prompt, Claude's text, or the name of a tool Claude started).
+func parseTranscriptLine(_ line: Substring) -> [Line] {
+    guard line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"user\""),
+          let j = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let type = j["type"] as? String,
+          j["isSidechain"] as? Bool != true, j["isMeta"] as? Bool != true, let msg = j["message"] as? [String: Any] else { return [] }
+    if type == "assistant" {
+        return ((msg["content"] as? [[String: Any]]) ?? []).compactMap { c -> Line? in
+            switch c["type"] as? String {
+            case "text": let t = (c["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return t.isEmpty ? nil : .claude(t)
+            case "tool_use": return .tool(c["name"] as? String ?? "tool")
+            default: return nil
+            }
+        }
+    }
+    guard type == "user" else { return [] }
+    var text = ""
+    if let s = msg["content"] as? String { text = s }
+    else if let parts = msg["content"] as? [[String: Any]] {
+        if parts.contains(where: { $0["type"] as? String == "tool_result" }) { return [] }
+        text = parts.compactMap { $0["text"] as? String }.joined(separator: " ")
+    }
+    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // hook output, pasted command wrappers and summaries are not something the user said
+    if text.isEmpty || text.hasPrefix("<") || text.hasPrefix("Stop hook") || text.hasPrefix("This session is being continued") || text.hasPrefix("[Request interrupted") { return [] }
+    return [.me(text)]
+}
+
+/// Follows one transcript file from a byte offset, handing back whole new lines.
+final class Tail {
+    let url: URL
+    var offset: UInt64
+    var partial = Data()
+    var dropFirst = false        // started mid-line: the first piece is not a whole line
+    init(url: URL, fromEnd: Bool, back: UInt64 = 0) {
+        self.url = url
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+        offset = fromEnd ? (size > back ? size - back : 0) : 0
+        dropFirst = back > 0 && offset > 0
+    }
+    func read() -> [Line] {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        if size < offset { offset = 0; partial = Data(); dropFirst = false }     // the file was replaced
+        guard size > offset else { return [] }
+        try? h.seek(toOffset: offset)
+        let data = (try? h.read(upToCount: Int(min(size - offset, 8_000_000)))) ?? Data()
+        offset += UInt64(data.count)
+        var buf = Data(partial + data)
+        partial = Data()
+        guard let lastNL = buf.lastIndex(of: 10) else { partial = buf; return [] }
+        if lastNL < buf.count - 1 { partial = Data(buf[(lastNL + 1)...]) }
+        buf = Data(buf[..<lastNL])
+        var lines = String(decoding: buf, as: UTF8.self).split(separator: "\n")
+        if dropFirst { dropFirst = false; if !lines.isEmpty { lines.removeFirst() } }
+        return lines.flatMap(parseTranscriptLine)
+    }
+}
+
+/// Text fit to be read aloud or shown small: no code blocks, headings, tables or link syntax.
+/// What a reply bubble shows, and (with the markdown taken out) exactly what is read aloud, so the read-along lines up.
+func replyText(_ md: String) -> String { plain(md, limit: 1600) }
+func markdownShown(_ t: String) -> AttributedString {
+    (try? AttributedString(markdown: t, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(t)
+}
+func speechText(_ md: String) -> String { String(markdownShown(replyText(md)).characters) }
+
+func plain(_ md: String, limit: Int) -> String {
+    var out: [String] = []; var inCode = false
+    for raw in md.components(separatedBy: "\n") {
+        var l = raw.trimmingCharacters(in: .whitespaces)
+        if l.hasPrefix("```") { inCode.toggle(); continue }
+        if inCode || l.hasPrefix("|") { continue }
+        while l.hasPrefix("#") { l.removeFirst() }
+        out.append(l.trimmingCharacters(in: .whitespaces))
+    }
+    var s = out.joined(separator: "\n")
+    while s.contains("\n\n\n") { s = s.replacingOccurrences(of: "\n\n\n", with: "\n\n") }
+    s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.count > limit { s = String(s.prefix(limit)).trimmingCharacters(in: .whitespacesAndNewlines) + "…" }
+    return s
+}
+
+// MARK: - speech recognition (Apple's on-device recognizer)
+
+/// One stretch of listening. Feed it audio; it reports the words so far, and `finish` returns everything that was said.
+final class Listen {
+    var onWords: ((_ done: String, _ tentative: String) -> Void)?      // main thread
+    private(set) var done = ""          // sentences the recognizer has settled
+    private(set) var tentative = ""     // the part still changing
+    private var cont: AsyncStream<AnalyzerInput>.Continuation?
+    private var analyzer: SpeechAnalyzer?
+    private var results: Task<Void, Never>?
+    private var converter: AVAudioConverter?
+    private var target: AVAudioFormat?
+    private var early: [AVAudioPCMBuffer] = []     // audio that arrived before the recognizer was ready
+    private var closed = false
+    private let lock = NSLock()
+    private(set) var peak: Float = 0
+    private(set) var top: Float = 0         // loudest sample of the whole listen
+    private(set) var buffers = 0
+    private(set) var inFormat = ""
+    var text: String { (done + " " + tentative).trimmingCharacters(in: .whitespaces) }
+    /// The microphone was swapped mid-listen: start the silence check over.
+    func resetLevels() { lock.lock(); buffers = 0; top = 0; peak = 0; converter = nil; lock.unlock() }
+
+    func begin() async -> Bool {
+        let transcriber = SpeechTranscriber(locale: speechLocale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { vlog("no speech model format (model not installed?)"); return false }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        results = Task { [weak self] in
+            do {
+                for try await r in transcriber.results {
+                    let t = String(r.text.characters); let final = r.isFinal
+                    if logWords { vlog("recognizer \(final ? "final" : "volatile") @\(String(format: "%.2f", r.range.start.seconds))–\(String(format: "%.2f", r.range.end.seconds)) s: \(t)") }
+                    await MainActor.run {
+                        guard let self else { return }
+                        if final { self.done = (self.done + " " + t).trimmingCharacters(in: .whitespaces); self.tentative = "" } else { self.tentative = t.trimmingCharacters(in: .whitespaces) }
+                        self.onWords?(self.done, self.tentative)
+                    }
+                }
+            } catch { vlog("recognizer error: \(error.localizedDescription)") }
+        }
+        do { try await analyzer.start(inputSequence: stream) } catch { vlog("analyzer start failed: \(error.localizedDescription)"); return false }
+        lock.lock(); self.analyzer = analyzer; self.cont = cont; self.target = format
+        let waiting = early; early = []; let wasClosed = closed; lock.unlock()
+        if wasClosed { cont.finish(); return true }       // stopped before the recognizer was ready: nothing to keep running
+        waiting.forEach(feed)
+        return true
+    }
+
+    /// Called from the audio thread with microphone audio in any format.
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }
+        buffers += 1; if buffers == 1 { inFormat = "\(buffer.format.sampleRate) Hz \(buffer.format.channelCount) ch" }
+        if let ch = buffer.floatChannelData?[0] { var p: Float = 0; for i in 0..<Int(buffer.frameLength) { p = max(p, abs(ch[i])) }; peak = max(peak * 0.9, p); top = max(top, p) }
+        guard let cont, let target else { if early.count < 600 { early.append(buffer) }; return }
+        if buffer.format == target { cont.yield(AnalyzerInput(buffer: buffer)); return }
+        if converter == nil || converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
+        guard let converter else { return }
+        let cap = AVAudioFrameCount(Double(buffer.frameLength) * target.sampleRate / buffer.format.sampleRate) + 16
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return }
+        var used = false; var err: NSError?
+        converter.convert(to: out, error: &err) { _, status in
+            if used { status.pointee = .noDataNow; return nil }
+            used = true; status.pointee = .haveData; return buffer
+        }
+        if err == nil, out.frameLength > 0 { cont.yield(AnalyzerInput(buffer: out)) }
+    }
+
+    /// No more audio: the recognizer settles the last words at once (no wait for silence) and the full text comes back.
+    func finish() async -> String {
+        // if the hotkey was pressed twice quickly, the recognizer may still be starting: give it a moment to take the early audio
+        for _ in 0..<40 { lock.lock(); let ready = cont != nil; lock.unlock(); if ready { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        lock.lock(); let cont = self.cont; let analyzer = self.analyzer; self.cont = nil; closed = true; lock.unlock()
+        cont?.finish()
+        let results = self.results
+        // whichever comes first: the recognizer settles the last words, or three seconds pass. Never wait on it alone.
+        let (gate, gateCont) = AsyncStream<Void>.makeStream()
+        Task { try? await analyzer?.finalizeAndFinishThroughEndOfInput(); _ = await results?.value; gateCont.yield(); gateCont.finish() }
+        Task { try? await Task.sleep(nanoseconds: 3_000_000_000); gateCont.yield(); gateCont.finish() }
+        for await _ in gate { break }
+        results?.cancel()
+        return await MainActor.run { self.text }
+    }
+}
+
+struct InputDevice: Equatable { let id: AudioDeviceID; let name: String; let uid: String; let builtIn: Bool }
+
+/// The Mac's microphones (devices with an input stream), without virtual loopback drivers.
+func inputDevices() -> [InputDevice] {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+    func string(_ id: AudioDeviceID, _ sel: AudioObjectPropertySelector) -> String {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var v: Unmanaged<CFString>?; var n = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &n, &v) == noErr, let v else { return "" }
+        return v.takeRetainedValue() as String
+    }
+    return ids.compactMap { id in
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        var n: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &a, 0, nil, &n) == noErr, n > 0 else { return nil }
+        var t: UInt32 = 0; var tn = UInt32(MemoryLayout<UInt32>.size)
+        var ta = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectGetPropertyData(id, &ta, 0, nil, &tn, &t)
+        if t == kAudioDeviceTransportTypeVirtual || t == kAudioDeviceTransportTypeAggregate { return nil }
+        let name = string(id, kAudioObjectPropertyName); if name.isEmpty { return nil }
+        return InputDevice(id: id, name: name, uid: string(id, kAudioDevicePropertyDeviceUID), builtIn: t == kAudioDeviceTransportTypeBuiltIn)
+    }
+}
+
+/// The microphone. Off until `start`; `stop` releases it so the orange dot goes away.
+final class Mic {
+    private var engine: AVAudioEngine?
+    private(set) var running = false
+    var engineRunning: Bool { engine?.isRunning ?? false }
+    private(set) var device: InputDevice?       // nil = the system's input
+    /// `device` nil uses whatever input the Mac is set to.
+    func start(into listen: Listen, device: InputDevice?) throws {
+        stop()
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        if let device, let unit = input.audioUnit {
+            var id = device.id
+            let st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            if st != noErr { throw NSError(domain: "VoiceKey", code: Int(st), userInfo: [NSLocalizedDescriptionKey: "Could not switch to \(device.name)"]) }
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw NSError(domain: "VoiceKey", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone found"]) }
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { buf, _ in listen.feed(buf) }
+        engine.prepare(); try engine.start()
+        self.engine = engine; self.device = device; running = true
+        // AirPods connecting or the input being changed stops the engine: the app starts it again
+        change = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in self?.onChange?() }
+    }
+    var onChange: (() -> Void)?
+    private var change: NSObjectProtocol?
+    func stop() {
+        if let change { NotificationCenter.default.removeObserver(change) }; change = nil
+        guard running, let engine else { return }; engine.inputNode.removeTap(onBus: 0); engine.stop(); self.engine = nil; running = false
+    }
+}
+
+// MARK: - the thread at the top right
+
+/// The thread's typeface: "" is the system font, "rounded" its rounded cut, anything else an installed family.
+/// Change it with: defaults write com.jeremiahsleman.voicekey font "Instrument Sans"
+var threadFont = UserDefaults.standard.string(forKey: "font") ?? ""
+func tf(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+    switch threadFont {
+    case "": return .system(size: size, weight: weight)
+    case "rounded": return .system(size: size, weight: weight, design: .rounded)
+    default: return Font.custom(threadFont, size: size).weight(weight)
+    }
+}
+
+struct Msg: Identifiable, Equatable {
+    enum Role { case me, claude }
+    enum State { case live, sending, sent, failed }
+    let id = UUID()
+    var role: Role
+    var text: String
+    var state: State = .sent
+}
+
+final class Chat: ObservableObject {
+    @Published var msgs: [Msg] = []
+    @Published var header = ""             // "LISTENING → name"
+    @Published var headerColor = Color.secondary
+    @Published var listening = false       // the wave in the header
+    @Published var working = false         // Claude is busy: thinking dots
+    @Published var activity = ""           // "Bash", "Read"… what Claude is doing
+    @Published var note = ""               // one-line notice (errors, session picked)
+    @Published var pinned = false
+    @Published var shown = false           // drives the open / close motion
+    @Published var sentPulse = 0           // each send sweeps a light around the edge once
+    @Published var speakingID: UUID?       // the reply being read aloud
+    @Published var spokenUpTo = 0          // characters of it already read
+    var flat = false                       // solid background, for rendering the thread to a picture
+    let meter = Meter()
+    func trim() { if msgs.count > 60 { msgs.removeFirst(msgs.count - 60) } }
+}
+
+/// The microphone level. Kept apart from Chat so ten updates a second redraw only the wave, not the whole thread.
+final class Meter: ObservableObject { @Published var level: CGFloat = 0 }
+
+/// A line that moves like a voice: flat when quiet, taller the louder the microphone hears.
+struct Wave: View {
+    @ObservedObject var meter: Meter
+    var color: Color
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { tl in
+            Canvas { ctx, size in
+                let t = tl.date.timeIntervalSinceReferenceDate
+                let amp = 1.2 + Double(min(meter.level, 1)) * Double(size.height / 2 - 1.5)
+                func line(_ phase: Double, _ freq: Double, _ scale: Double) -> Path {
+                    var p = Path()
+                    for x in stride(from: 0.0, through: Double(size.width), by: 1.5) {
+                        let u = x / Double(size.width)
+                        let envelope = sin(u * .pi)                          // pinned at both ends
+                        let y = Double(size.height) / 2 + sin(u * freq * .pi * 2 + t * phase) * amp * envelope * scale
+                        if x == 0 { p.move(to: CGPoint(x: x, y: y)) } else { p.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                    return p
+                }
+                ctx.stroke(line(-5.2, 1.6, 0.55), with: .color(color.opacity(0.35)), lineWidth: 1)
+                ctx.stroke(line(4.1, 1.15, 1), with: .color(color), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+            }
+        }
+        .frame(width: 54, height: 16)
+    }
+}
+
+/// Three dots rising one after another, like a small wave.
+struct Dots: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { tl in
+            let t = tl.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 4) {
+                ForEach(0..<3, id: \.self) { i in
+                    let s = sin(t * 5.2 - Double(i) * 0.95)
+                    Circle().fill(Color.primary.opacity(0.42 + 0.3 * max(0, s))).frame(width: 5.5, height: 5.5).offset(y: -2.6 * max(0, s))
+                }
+            }
+        }
+        .frame(height: 12)
+    }
+}
+
+/// Lays words out like text, so each word can arrive with its own motion.
+struct Flow: Layout {
+    var spacing: CGFloat = 4.2
+    var lineSpacing: CGFloat = 3
+    func arrange(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, points: [CGPoint]) {
+        var x: CGFloat = 0, y: CGFloat = 0, lineH: CGFloat = 0, maxX: CGFloat = 0
+        var pts: [CGPoint] = []
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > 0, x + s.width > width { x = 0; y += lineH + lineSpacing; lineH = 0 }
+            pts.append(CGPoint(x: x, y: y)); x += s.width + spacing; lineH = max(lineH, s.height); maxX = max(maxX, x - spacing)
+        }
+        return (CGSize(width: maxX, height: y + lineH), pts)
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { arrange(subviews, width: proposal.width ?? 280).size }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let a = arrange(subviews, width: bounds.width)
+        for (v, p) in zip(subviews, a.points) { v.place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified) }
+    }
+}
+
+struct BlurIn: ViewModifier {
+    var radius: CGFloat; var opacity: Double
+    func body(content: Content) -> some View { content.blur(radius: radius).opacity(opacity) }
+}
+extension AnyTransition {
+    /// A word comes into focus: blurred and faint, then sharp.
+    static var focus: AnyTransition { .modifier(active: BlurIn(radius: 5, opacity: 0), identity: BlurIn(radius: 0, opacity: 1)) }
+}
+
+struct Bubble: View {
+    let m: Msg
+    let compact: Bool
+    var spoken: Int?                     // when this reply is being read aloud: how many characters have been said
+    var claudeText: String { compact ? replyText(m.text) : plain(m.text, limit: 6000) }
+    var shown: AttributedString {
+        // same formatted text whether or not it is being read, so nothing jumps when the voice starts
+        var a = markdownShown(claudeText)
+        guard let spoken else { return a }
+        // read aloud: the part already said stays bright, the rest waits dimmed
+        let n = a.characters.count
+        let cut = a.index(a.startIndex, offsetByCharacters: min(max(spoken, 0), n))
+        if cut < a.endIndex { a[cut..<a.endIndex].foregroundColor = Color.primary.opacity(0.38) }
+        return a
+    }
+    var words: [String] { m.text.split(separator: " ").map(String.init) }
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            if m.role == .me { Spacer(minLength: 46) }
+            VStack(alignment: m.role == .me ? .trailing : .leading, spacing: 3) {
+                Group {
+                    if m.role == .me && m.state == .live {
+                        // words come into focus one by one as they are heard
+                        Flow { ForEach(Array(words.enumerated()), id: \.offset) { _, w in Text(w).transition(.focus) } }
+                            .animation(.easeOut(duration: 0.28), value: words.count)
+                    } else if m.role == .me {
+                        Text(m.text)
+                    } else {
+                        Text(shown).animation(.linear(duration: 0.12), value: spoken)
+                    }
+                }
+                .font(tf(13.5)).lineSpacing(1.5)
+                .foregroundStyle(m.role == .me ? Color.white : Color.primary)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(m.role == .me ? AnyShapeStyle(Color.accentColor.opacity(m.state == .live ? 0.5 : (m.state == .sending ? 0.75 : 1))) : AnyShapeStyle(Color.primary.opacity(0.11)),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .animation(.easeOut(duration: 0.25), value: m.state)
+                if m.role == .me && m.state == .failed {
+                    Text("Not delivered").font(tf(10.5, .medium)).foregroundStyle(.red)
+                }
+            }
+            if m.role == .claude { Spacer(minLength: 46) }
+        }
+        .transition(.asymmetric(insertion: .scale(scale: 0.9, anchor: m.role == .me ? .bottomTrailing : .bottomLeading).combined(with: .opacity), removal: .opacity))
+    }
+}
+
+/// The card itself: macOS's Liquid Glass, which bends and tints whatever is behind it.
+/// (A plain dark fill when the thread is drawn to a picture, where there is nothing behind it.)
+struct CardSurface: ViewModifier {
+    var flat: Bool
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        if flat {
+            content.background(Color(white: 0.16), in: shape).overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+        } else if UserDefaults.standard.string(forKey: "surface") == "frosted" {
+            content.background(.ultraThinMaterial, in: shape).overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+        } else {
+            content.glassEffect(.regular, in: shape)
+        }
+    }
+}
+
+/// A light that travels once around the edge of the card when words are sent.
+struct SendGlow: View {
+    var pulse: Int
+    @State private var angle = 0.0
+    @State private var strength = 0.0
+    var body: some View {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(AngularGradient(stops: [.init(color: .clear, location: 0), .init(color: .clear, location: 0.62), .init(color: Color.accentColor.opacity(0.9), location: 0.86),
+                                                  .init(color: .white, location: 0.97), .init(color: .clear, location: 1)], center: .center, angle: .degrees(angle)), lineWidth: 1.6)
+            .opacity(strength).blur(radius: 0.4).allowsHitTesting(false)
+            .onChange(of: pulse) { _, _ in
+                angle = -90; strength = 1
+                withAnimation(.easeInOut(duration: 1.05)) { angle = 270 }
+                withAnimation(.easeIn(duration: 0.45).delay(0.7)) { strength = 0 }
+            }
+    }
+}
+
+struct ThreadView: View {
+    @ObservedObject var chat: Chat
+    var visible: [Msg] { chat.pinned ? chat.msgs : Array(chat.msgs.suffix(14)) }
+    /// The bubbles, then the thinking pill.
+    var list: some View {
+        VStack(spacing: 6) {
+            ForEach(visible) { m in Bubble(m: m, compact: !chat.pinned, spoken: m.id == chat.speakingID ? chat.spokenUpTo : nil).id(m.id) }
+            if chat.working {
+                HStack(spacing: 7) {
+                    Dots()
+                    Text(chat.activity.isEmpty ? "Thinking" : chat.activity).font(tf(11.5, .medium)).foregroundStyle(.secondary)
+                        .contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: chat.activity)
+                }
+                .padding(.horizontal, 11).padding(.vertical, 7).background(Color.primary.opacity(0.09), in: Capsule())
+                .frame(maxWidth: .infinity, alignment: .leading).id("dots")
+                .transition(.asymmetric(insertion: .scale(scale: 0.85, anchor: .leading).combined(with: .opacity), removal: .opacity))
+            }
+            Color.clear.frame(height: 0.5).id("end")
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Circle().fill(chat.headerColor).frame(width: 7, height: 7)
+                Text(chat.header).font(tf(10.5, .semibold)).tracking(0.6).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                if chat.listening { Wave(meter: chat.meter, color: .red).transition(.opacity.combined(with: .scale(scale: 0.6, anchor: .trailing))) }
+            }
+            if !visible.isEmpty || chat.working {
+                if chat.flat { list } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) { list }
+                            .frame(maxHeight: chat.pinned ? 520 : 380).fixedSize(horizontal: false, vertical: true)
+                            .onChange(of: chat.msgs) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                            .onChange(of: chat.working) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                }
+            }
+            if !chat.note.isEmpty {
+                Text(chat.note).font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).transition(.opacity)
+            }
+        }
+        .padding(14)
+        .frame(width: 372, alignment: .leading)
+        .modifier(CardSurface(flat: chat.flat))
+        .overlay(SendGlow(pulse: chat.sentPulse))
+        .shadow(color: .black.opacity(chat.flat ? 0 : 0.14), radius: 14, y: 5)
+        // opens out of the menu bar corner: small and blurred, then full size and sharp
+        .scaleEffect(chat.shown ? 1 : 0.9, anchor: .topTrailing).blur(radius: chat.shown ? 0 : 7).opacity(chat.shown ? 1 : 0)
+        .padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 26)
+        .fixedSize(horizontal: false, vertical: true)
+        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: chat.shown)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: chat.msgs)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: chat.working)
+        .animation(.easeOut(duration: 0.2), value: chat.listening)
+        .animation(.easeOut(duration: 0.2), value: chat.note)
+    }
+}
+
+struct CardHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// The thread at the top of a tall, see-through panel. The panel never changes size (resizing a window while SwiftUI
+/// animates inside it is what made the card stutter); the card grows and shrinks inside it.
+struct HudRoot: View {
+    @ObservedObject var chat: Chat
+    var onHeight: (CGFloat) -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            ThreadView(chat: chat)
+                .background(GeometryReader { g in Color.clear.preference(key: CardHeight.self, value: g.size.height) })
+            Spacer(minLength: 0)
+        }
+        .frame(width: Hud.size.width, height: Hud.size.height, alignment: .top)
+        .onPreferenceChange(CardHeight.self) { h in onHeight(h) }
+    }
+}
+
+/// The floating panel that holds the thread. The mouse passes through it, except over the card itself (so it can scroll).
+final class Hud {
+    static let size = CGSize(width: 408, height: 640)
+    let panel: NSPanel
+    let chat = Chat()
+    var hideWork: DispatchWorkItem?
+    var visible = false
+    var cardHeight: CGFloat = 0
+    var mouseTimer: Timer?
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(origin: .zero, size: Hud.size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
+        panel.level = .statusBar; panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.becomesKeyOnlyIfNeeded = true
+        let host = NSHostingView(rootView: HudRoot(chat: chat, onHeight: { _ in }))
+        host.sizingOptions = []
+        panel.contentView = host
+        host.rootView = HudRoot(chat: chat, onHeight: { [weak self] h in self?.cardHeight = h })
+    }
+
+    /// Top right of the screen the pointer is on, under the menu bar. Only moves when the screen changes.
+    func place() {
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first
+        guard let v = screen?.visibleFrame else { return }
+        let f = NSRect(x: v.maxX - Hud.size.width + 4, y: v.maxY - Hud.size.height - 2, width: Hud.size.width, height: Hud.size.height)
+        if f != panel.frame { panel.setFrame(f, display: false) }
+    }
+    var cardRect: NSRect {
+        let f = panel.frame
+        return NSRect(x: f.minX, y: f.maxY - cardHeight, width: f.width, height: cardHeight)
+    }
+    var mouseOverCard: Bool { visible && cardHeight > 0 && NSMouseInRect(NSEvent.mouseLocation, cardRect, false) }
+
+    /// Bring the thread up. `hideAfter` nil keeps it until something else hides it; ignored while kept open.
+    func show(hideAfter: TimeInterval?) {
+        hideWork?.cancel()
+        if !visible {
+            visible = true; place(); panel.alphaValue = 1; panel.orderFrontRegardless()
+            mouseTimer?.invalidate()
+            mouseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let over = self.mouseOverCard
+                if self.panel.ignoresMouseEvents == over { self.panel.ignoresMouseEvents = !over }
+            }
+        }
+        if !chat.shown { DispatchQueue.main.async { self.chat.shown = true } }
+        guard let hideAfter, !chat.pinned else { return }
+        let work = DispatchWorkItem { [weak self] in self?.hide() }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + hideAfter, execute: work)
+    }
+    func hide() {
+        guard visible, !chat.pinned else { return }
+        // still being read or scrolled: wait until the pointer leaves the card
+        if mouseOverCard { show(hideAfter: 2); return }
+        visible = false; chat.shown = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.visible else { return }
+            self.panel.orderOut(nil); self.chat.note = ""
+            self.mouseTimer?.invalidate(); self.mouseTimer = nil; self.panel.ignoresMouseEvents = true
+        }
+    }
+    func setPinned(_ on: Bool) {
+        chat.pinned = on
+        if on { show(hideAfter: nil) } else { show(hideAfter: 4) }
+    }
+    func header(_ text: String, _ color: Color) { chat.header = text; chat.headerColor = color }
+    func note(_ text: String, hideAfter: TimeInterval = 4) { chat.note = text; show(hideAfter: hideAfter) }
+}
+
+/// `VoiceKey --render out.png <state>`: draws the thread to a picture, so the look can be checked with the screen off.
+@MainActor func renderThread(_ path: String, _ state: String) -> Int32 {
+    let chat = Chat(); chat.flat = true; chat.shown = true
+    chat.header = "FIX THE FLAKY DEPLOY"; chat.headerColor = .secondary
+    switch state {
+    case "listening":
+        chat.header = "TO  FIX THE FLAKY DEPLOY"; chat.headerColor = .red; chat.listening = true; chat.meter.level = 0.7
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed", state: .live)]
+    case "working":
+        chat.headerColor = .green; chat.working = true; chat.activity = "Bash"
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?")]
+    case "speaking":
+        let r = Msg(role: .claude, text: "The deploy failed because the build step ran out of memory. I raised the limit and re-ran it. It's live now.")
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?"), r]; chat.speakingID = r.id; chat.spokenUpTo = 58
+    case "failed":
+        chat.header = "NOT SENT"; chat.headerColor = .red
+        chat.msgs = [Msg(role: .me, text: "Push it to GitHub", state: .failed)]; chat.note = "Claude is asking a question in that tab. Answer it there first. Your words are on the clipboard."
+    default:
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?"),
+                     Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.\n\nIt's live now, and the site check passed.")]
+    }
+    let r = ImageRenderer(content: ThreadView(chat: chat).background(Color(white: 0.05)).environment(\.colorScheme, .dark))
+    r.scale = 2
+    guard let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return 1 }
+    do { try png.write(to: URL(fileURLWithPath: path)); return 0 } catch { return 1 }
+}
+
+// MARK: - first-run setup window
+
+enum Check: Equatable { case ok, todo, blocked, busy }
+
+/// What VoiceKey needs from macOS, checked live so the window ticks things off as you allow them.
+final class Setup: ObservableObject {
+    @Published var mic: Check = .todo
+    @Published var speech: Check = .todo
+    @Published var terminal: Check = .todo
+    @Published var claudeOpen = 0
+    @Published var flat = false
+    var allDone: Bool { mic == .ok && speech == .ok && terminal == .ok }
+
+    func refresh() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: mic = .ok
+        case .notDetermined: if mic != .busy { mic = .todo }
+        default: mic = .blocked
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let st = terminalPermission(ask: false)
+            let n = scanSessions().filter { $0.deliverable }.count
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.claudeOpen = n
+                if self.terminal != .busy { self.terminal = st == noErr ? .ok : (st == -1743 ? .blocked : .todo) }
+            }
+        }
+        Task { [weak self] in
+            let t = SpeechTranscriber(locale: speechLocale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+            let st = await AssetInventory.status(forModules: [t])
+            let want = speechLocale.identifier(.bcp47)
+            let have = await SpeechTranscriber.installedLocales.contains { $0.identifier(.bcp47) == want }
+            let ready = st == .installed || have
+            if ready != (self?.speech == .ok) { vlog("setup: speech model status \(st), en installed \(have)") }
+            await MainActor.run { guard let self else { return }; if self.speech != .busy { self.speech = ready ? .ok : .todo } }
+        }
+    }
+
+    func allowMic() {
+        if mic == .blocked { openSettings("Privacy_Microphone"); return }
+        mic = .busy
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in DispatchQueue.main.async { self?.mic = .todo; self?.refresh() } }
+    }
+    func allowTerminal() {
+        if terminal == .blocked { openSettings("Privacy_Automation"); return }
+        terminal = .busy
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // macOS can only ask about Terminal while it is running
+            if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").isEmpty {
+                run("/usr/bin/open", ["-g", "-j", "-a", "Terminal"]); Thread.sleep(forTimeInterval: 1.5)
+            }
+            let st = terminalPermission(ask: true)
+            vlog("setup: permission to type into Terminal: \(st == noErr ? "allowed" : "status \(st)")")
+            DispatchQueue.main.async { self?.terminal = .todo; self?.refresh() }
+        }
+    }
+    func getSpeech() {
+        speech = .busy
+        Task { [weak self] in
+            let t = SpeechTranscriber(locale: speechLocale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+            do { if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) { try await req.downloadAndInstall() } }
+            catch { vlog("speech download failed: \(error.localizedDescription)") }
+            await MainActor.run { self?.speech = .todo; self?.refresh() }
+        }
+    }
+    func openSettings(_ pane: String) {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    }
+}
+
+struct SetupRow: View {
+    let title: String, detail: String, state: Check, action: String, blockedAction: String, go: () -> Void
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                Circle().fill(state == .ok ? Color.green.opacity(0.9) : Color.primary.opacity(0.1)).frame(width: 26, height: 26)
+                switch state {
+                case .ok: Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
+                case .busy: ProgressView().controlSize(.small).scaleEffect(0.7)
+                case .blocked: Image(systemName: "exclamationmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.orange)
+                case .todo: Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.5).frame(width: 12, height: 12)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(tf(14, .semibold))
+                Text(state == .blocked ? "Turned off in System Settings. Switch it on there, and this ticks by itself." : detail)
+                    .font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if state == .todo || state == .blocked {
+                Button(state == .blocked ? blockedAction : action, action: go)
+                    .buttonStyle(.borderedProminent).controlSize(.regular).tint(state == .blocked ? .orange : .accentColor)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: state)
+    }
+}
+
+struct SetupView: View {
+    @ObservedObject var setup: Setup
+    var finish: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "mic.fill").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    .frame(width: 34, height: 34).background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Set up VoiceKey").font(tf(18, .bold))
+                    Text("Talk to any Claude Code session. Everything stays on this Mac.").font(tf(12)).foregroundStyle(.secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                SetupRow(title: "Microphone", detail: "So it can hear you, only while you hold the hotkey or have it switched on.", state: setup.mic, action: "Allow", blockedAction: "Open Settings", go: setup.allowMic)
+                SetupRow(title: "Speech recognition", detail: "Apple's on-device model turns your voice into text. About 150 MB, once.", state: setup.speech, action: "Download", blockedAction: "Open Settings", go: setup.getSpeech)
+                SetupRow(title: "Typing into Terminal", detail: "Your words are typed into the Claude tab you choose, like you typed them.", state: setup.terminal, action: "Allow", blockedAction: "Open Settings", go: setup.allowTerminal)
+            }
+            Divider().opacity(0.5)
+            HStack(spacing: 10) {
+                Text("⌥ Z").font(.system(size: 13, weight: .semibold, design: .rounded)).padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("Tap to start, tap again to send. Or hold, talk, let go. Esc cancels.").font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Circle().fill(setup.claudeOpen > 0 ? Color.green : Color.orange).frame(width: 7, height: 7)
+                Text(!FileManager.default.fileExists(atPath: claudeDir.appendingPathComponent("sessions").path) ? "Claude Code's session list wasn't found in \(claudeDir.path). Update Claude Code, then start a session." : setup.claudeOpen > 0 ? "\(setup.claudeOpen) Claude session\(setup.claudeOpen == 1 ? "" : "s") open in Terminal. Pick one from the mic menu in the menu bar."
+                                          : "No Claude session is open in Terminal yet. Start one with claude, then press ⌥ Z.")
+                    .font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button(setup.allDone ? "Start using VoiceKey" : "Skip for now", action: finish)
+                    .buttonStyle(.borderedProminent).controlSize(.large).tint(setup.allDone ? .accentColor : .gray).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 440)
+        .modifier(CardSurface(flat: setup.flat))
+        .padding(14)
+    }
+}
+
+/// A borderless window can only take clicks if it is allowed to become the key window.
+final class SetupWindow: NSWindow { override var canBecomeKey: Bool { true } }
+
+// MARK: - app
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpeechSynthesizerDelegate {
+    var item: NSStatusItem!
+    var menu: NSMenu!
+    var hotKey: EventHotKeyRef?
+    let hud = Hud()
+    let mic = Mic()
+    var listen: Listen?
+    var listening = false
+    var busyToggle = false              // a start or stop is in flight; a second press waits for it
+    var sessions: [CSession] = []
+    var pickedID: String? = UserDefaults.standard.string(forKey: "pickedSession")
+    var speak = false                   // read Claude's replies aloud; off at every launch
+    var tail: Tail?
+    var tailID = ""
+    var awaiting = false                // words were sent; watching for the reply
+    var sawBusy = false
+    var sentAt = Date.distantPast
+    var lastReply = ""
+    var autoSend: DispatchWorkItem?
+    var sentSoFar = 0                   // how much of the current listen's settled text has already been sent
+    var levelTimer: Timer?
+
+    let stateItem = NSMenuItem(title: "Mic off", action: nil, keyEquivalent: "")
+    let talkHeader = NSMenuItem(title: "Which Claude session should hear you?", action: nil, keyEquivalent: "")
+    let toggleItem = NSMenuItem(title: "Start listening", action: #selector(toggle), keyEquivalent: "z")
+    let speakItem = NSMenuItem(title: "Speak replies out loud", action: #selector(toggleSpeak), keyEquivalent: "")
+    let pinItem = NSMenuItem(title: "Keep conversation open", action: #selector(togglePin), keyEquivalent: "")
+    let setupItem = NSMenuItem(title: "Set up VoiceKey…", action: #selector(showSetup), keyEquivalent: "")
+    let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    @objc func toggleLogin() {
+        let svc = SMAppService.mainApp
+        do {
+            if svc.status == .enabled { try svc.unregister() } else { try svc.register() }
+        } catch {
+            vlog("open at login: \(error.localizedDescription)")
+            hud.header("VOICEKEY", .secondary)
+            hud.note("macOS wouldn't change this: \(error.localizedDescription) Move VoiceKey to Applications and try again.", hideAfter: 8)
+        }
+        loginItem.state = svc.status == .enabled ? .on : .off
+    }
+    let setup = Setup()
+    var setupWindow: NSWindow?
+    var setupTimer: Timer?
+
+    @objc func showSetup() {
+        setup.refresh()
+        if let w = setupWindow { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
+        let host = NSHostingController(rootView: SetupView(setup: setup, finish: { [weak self] in self?.closeSetup() }))
+        let size = host.sizeThatFits(in: CGSize(width: 480, height: 2000))
+        let w = SetupWindow(contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = true; w.isMovableByWindowBackground = true
+        w.contentViewController = host; w.setContentSize(size); w.center(); w.level = .floating
+        w.isReleasedWhenClosed = false
+        setupWindow = w
+        NSApp.setActivationPolicy(.regular)       // a menu-bar-only app cannot take keyboard focus for a window otherwise
+        w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        setupTimer?.invalidate()
+        setupTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.setup.refresh() }
+    }
+    func closeSetup() {
+        UserDefaults.standard.set(true, forKey: "setupSeen")
+        setupTimer?.invalidate(); setupTimer = nil
+        setupWindow?.orderOut(nil); setupWindow = nil
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    /// The session the words go to: the one picked in the menu while it is still open, else the most recently active one that can take them.
+    var stickyID: String?               // the session last talked to when none was picked: it stays the target while it can take words
+    var talkingToID: String?            // fixed from the moment listening starts until the reply is done
+    var target: CSession? {
+        if let id = talkingToID, let t = sessions.first(where: { $0.id == id }) { return t }
+        if let p = sessions.first(where: { $0.id == pickedID }) { return p }
+        if let s = sessions.first(where: { $0.id == stickyID && $0.deliverable }) { return s }
+        return sessions.first { $0.deliverable }
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "VoiceKey"      // remembers its place; it is kept at the right end so a crowded bar never hides it
+        menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
+        stateItem.isEnabled = false; talkHeader.isEnabled = false
+        toggleItem.target = self; toggleItem.keyEquivalentModifierMask = [.option]
+        speakItem.target = self; pinItem.target = self
+        menu.addItem(stateItem); menu.addItem(.separator())
+        menu.addItem(talkHeader); menu.addItem(.separator())
+        setupItem.target = self
+        menu.addItem(toggleItem); menu.addItem(pinItem); menu.addItem(speakItem); menu.addItem(micItem); menu.addItem(.separator())
+        loginItem.target = self
+        menu.addItem(setupItem); menu.addItem(loginItem); menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit VoiceKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item.menu = menu
+
+        registerHotKey()
+        let dn = DistributedNotificationCenter.default()
+        // Test hooks. Any program on the Mac can post these notifications, so they are off unless switched on:
+        //   defaults write com.jeremiahsleman.voicekey devHooks -bool true     (then relaunch; delete the key to turn them off)
+        if UserDefaults.standard.bool(forKey: "devHooks") { installDevHooks(dn); vlog("DEV HOOKS ARE ON") }
+        dn.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.cancelListening("The screen locked, so the mic was turned off."); self?.stopSpeaking() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.cancelListening("The Mac went to sleep, so the mic was turned off."); self?.stopSpeaking() }
+        sessions = scanSessions(); rebuildSessionMenu(); render()
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.pollReply() }
+        // load the speech model now, so the first press of the hotkey is not the slow one
+        Task.detached(priority: .utility) {
+            if let l = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) { speechLocale = l }
+            vlog("listening in \(speechLocale.identifier(.bcp47))")
+            let t = SpeechTranscriber(locale: speechLocale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+            if let f = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t]) { try? await SpeechAnalyzer(modules: [t]).prepareToAnalyze(in: f); vlog("speech model ready (\(f.sampleRate) Hz)") }
+            else { vlog("speech model NOT available") }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let st = terminalPermission(ask: true)
+            vlog("permission to type into Terminal: \(st == noErr ? "allowed" : (st == -1743 ? "REFUSED" : "status \(st)"))")
+            if st == -1743 { DispatchQueue.main.async { self.hud.header("VOICEKEY", .red); self.hud.note("VoiceKey can't type into Terminal until you allow it: System Settings → Privacy & Security → Automation → VoiceKey → Terminal.", hideAfter: 15) } }
+        }
+        // First run, or anything the app needs is still missing: show the setup window once.
+        setup.refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            if !UserDefaults.standard.bool(forKey: "setupSeen") && !self.setup.allDone { self.showSetup() }
+        }
+        vlog("VoiceKey 2 started")
+    }
+
+    /// Hooks for driving the app without the keyboard or microphone. Only installed when `devHooks` is switched on.
+    func installDevHooks(_ dn: DistributedNotificationCenter) {
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.speakon"), object: nil, queue: .main) { [weak self] _ in self?.speak = true; vlog("dev: speak replies -> true") }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.setmic"), object: nil, queue: .main) { [weak self] n in
+            guard let self, let want = n.object as? String else { return }
+            if let d = inputDevices().first(where: { $0.name.contains(want) }) { self.micUID = d.uid; self.silentUntil = .distantPast; vlog("dev: microphone -> \(d.name)") }
+            else { self.micUID = ""; vlog("dev: microphone -> automatic") }
+        }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.toggle"), object: nil, queue: .main) { [weak self] _ in self?.toggle() }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.pick"), object: nil, queue: .main) { [weak self] n in
+            guard let self, let want = n.object as? String, let s = self.sessions.first(where: { $0.id.hasPrefix(want) }) else { return }
+            self.pick(s)
+        }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.fakeheard"), object: nil, queue: .main) { [weak self] n in
+            guard let self, let t = n.object as? String else { return }
+            self.showLive(t); self.send(t)
+        }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.demo"), object: nil, queue: .main) { [weak self] n in self?.demo(n.object as? String ?? "") }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.pin"), object: nil, queue: .main) { [weak self] _ in self?.togglePin() }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.dump"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            vlog("dump listening=\(self.listening) mic=\(self.mic.running) speak=\(self.speak) pinned=\(self.hud.chat.pinned) awaiting=\(self.awaiting) target=\(self.target?.name ?? "none") sessions=\(self.sessions.map { "\($0.name)[\($0.state)]" }) msgs=\(self.hud.chat.msgs.count) buffers=\(self.listen?.buffers ?? -1) loudest=\(self.listen?.top ?? -1) panel=\(self.hud.panel.frame)")
+        }
+
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.keydown"), object: nil, queue: .main) { [weak self] _ in self?.keyDown() }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.keyup"), object: nil, queue: .main) { [weak self] _ in self?.keyUp() }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.cancel"), object: nil, queue: .main) { [weak self] _ in self?.cancelListening("Cancelled.") }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.say"), object: nil, queue: .main) { [weak self] n in
+            guard let self, self.speak, let t = n.object as? String else { return }      // only if speaking is switched on
+            let m = Msg(role: .claude, text: t); self.hud.chat.msgs.append(m); self.say(t, id: m.id)
+        }
+    }
+
+    // MARK: sessions
+
+    func refresh() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let found = scanSessions()
+            DispatchQueue.main.async {
+                guard let self, !self.menuOpen, found != self.sessions else { return }
+                self.sessions = found; self.rebuildSessionMenu(); self.render()
+            }
+        }
+    }
+
+    var menuOpen = false
+    func menuWillOpen(_ menu: NSMenu) { guard menu === self.menu else { return }; menuOpen = true; loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off; sessions = scanSessions(); rebuildSessionMenu(); rebuildMicMenu(); render() }
+    func menuDidClose(_ menu: NSMenu) { if menu === self.menu { menuOpen = false } }
+
+    func rebuildSessionMenu() {
+        menu.items.filter { $0.tag == 77 }.forEach { menu.removeItem($0) }
+        var at = menu.index(of: talkHeader) + 1
+        let current = target
+        for s in sessions.prefix(12) {
+            let mi = NSMenuItem(title: s.name, action: #selector(pickItem(_:)), keyEquivalent: "")
+            mi.target = self; mi.tag = 77; mi.representedObject = s.id
+            mi.state = s.id == current?.id ? .on : .off
+            mi.subtitle = s.folder.isEmpty ? s.state : "\(s.state)  ·  \(s.folder)"
+            mi.isEnabled = s.deliverable
+            menu.insertItem(mi, at: at); at += 1
+        }
+        if sessions.isEmpty {
+            let none = NSMenuItem(title: "No Claude session is open", action: nil, keyEquivalent: ""); none.tag = 77; none.isEnabled = false
+            menu.insertItem(none, at: at)
+        }
+    }
+
+    @objc func pickItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let s = sessions.first(where: { $0.id == id }) else { return }
+        pick(s)
+    }
+    func pick(_ s: CSession) {
+        pickedID = s.id; UserDefaults.standard.set(s.id, forKey: "pickedSession")
+        vlog("picked \(s.name) (\(s.id.prefix(8)))")
+        rebuildSessionMenu(); render()
+        hud.chat.msgs = []; tail = nil; tailID = ""; awaiting = false; hud.chat.working = false; hud.chat.note = ""
+        loadRecent(s)
+        hud.header(listening ? "TO  \(s.name.uppercased())" : "NOW TALKING TO  \(s.name.uppercased())", listening ? .red : .secondary)
+        hud.show(hideAfter: listening ? nil : 5)
+    }
+
+    /// The last few messages of that session, so the thread is not empty.
+    func loadRecent(_ s: CSession) {
+        guard let url = transcriptURL(s.id) else { return }
+        let t = Tail(url: url, fromEnd: true, back: 400_000)
+        var recent: [Msg] = []
+        for l in t.read() { switch l { case .me(let x): recent.append(Msg(role: .me, text: plain(x, limit: 600))); case .claude(let x): recent.append(Msg(role: .claude, text: x)); case .tool: break } }
+        hud.chat.msgs = Array(recent.suffix(8))
+        tail = t; tailID = s.id
+    }
+
+    // MARK: listening
+
+    @objc func toggle() {
+        guard !busyToggle else { vlog("toggle ignored (still switching)"); return }
+        vlog("toggle listening=\(listening)")
+        stopSpeaking()
+        if listening { stopListening() } else { startListening() }
+    }
+
+    // Tap Option+Z to start and tap again to send; or hold it, talk, and let go to send.
+    var pressedAt = Date.distantPast
+    var startedByPress = false
+    func keyDown() {
+        // while the reply is being read out, the hotkey only stops the voice
+        if synthesizer != nil { stopSpeaking(); startedByPress = false; vlog("hotkey: voice stopped"); return }
+        pressedAt = Date(); startedByPress = !listening && !busyToggle
+        toggle()
+    }
+    func keyUp() {
+        let wasPress = startedByPress; startedByPress = false
+        let heldFor = Date().timeIntervalSince(pressedAt)
+        vlog("key up after \(String(format: "%.2f", heldFor)) s, listening for \(listening ? String(format: "%.2f", Date().timeIntervalSince(listenStartedAt)) : "-") s")
+        // Hold-to-talk only when the key was kept down well after the mic really began (it can take a second or two to start).
+        // A tap, a slow tap, or a release while the mic is still starting all just leave it listening.
+        guard wasPress, listening, !busyToggle, Date().timeIntervalSince(listenStartedAt) > 1.5, heldFor > 1.5 else { return }
+        stopListening()
+    }
+    var listenStartedAt = Date.distantPast
+
+    /// Stop the microphone and send nothing. Whatever was heard goes to the clipboard, so it is never lost.
+    func cancelListening(_ why: String) {
+        guard listening, let l = listen else { return }
+        vlog("cancel listening: \(why)")
+        listening = false; listen = nil; autoSend?.cancel(); levelTimer?.invalidate(); hud.chat.meter.level = 0; hud.chat.listening = false
+        if !awaiting { talkingToID = nil }
+        mic.stop(); setEscape(false); render()
+        let heard = String(l.text.dropFirst(min(sentSoFar, l.text.count))).trimmingCharacters(in: .whitespaces)
+        Task { _ = await l.finish() }
+        hud.chat.msgs.removeAll { $0.state == .live }
+        if !heard.isEmpty { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(heard, forType: .string) }
+        hud.header((target?.name ?? "VoiceKey").uppercased(), .secondary)
+        hud.note(heard.isEmpty ? why : "\(why) What you said is on the clipboard.", hideAfter: 3)
+    }
+
+    func startListening() {
+        guard let t = target, t.deliverable else {
+            hud.header("VOICEKEY", .secondary)
+            hud.note(target.map { "\"\($0.name)\" is \($0.stopped ? "paused. Type fg in its Terminal tab" : "not in a Terminal tab"), or pick another session from the mic menu." } ?? "No Claude session is open in Terminal. Start one, then press Option+Z.", hideAfter: 7)
+            return
+        }
+        busyToggle = true; talkingToID = t.id; stickyID = t.id
+        // The mic can need half a second to wake after sitting idle: show that right away, and turn red when it can really hear you.
+        hud.chat.note = ""; hud.header("GETTING READY…", .orange); hud.show(hideAfter: 8)
+        let begin: (@escaping (Bool) -> Void) -> Void = { done in
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { done(true) }
+            else { AVCaptureDevice.requestAccess(for: .audio) { ok in DispatchQueue.main.async { done(ok) } } }
+        }
+        begin { [weak self] ok in
+            do {
+                guard let self else { return }
+                guard ok else { self.busyToggle = false; self.talkingToID = nil; self.hud.note("VoiceKey needs the microphone: System Settings → Privacy & Security → Microphone.", hideAfter: 8); return }
+                let l = Listen()
+                l.onWords = { [weak self, weak l] done, tentative in guard let self, let l, self.listen === l else { return }; self.heard(done: done, tentative: tentative) }
+                let t0 = Date(); let dev = self.chosenMic(); let t1 = Date()
+                do { try self.mic.start(into: l, device: dev); vlog("mic start: choose device \(Int(t1.timeIntervalSince(t0) * 1000)) ms, engine \(Int(Date().timeIntervalSince(t1) * 1000)) ms") } catch {
+                    self.busyToggle = false; self.talkingToID = nil; vlog("mic failed: \(error.localizedDescription)")
+                    self.hud.note("The microphone would not start: \(error.localizedDescription)", hideAfter: 6); return
+                }
+                self.listen = l; self.listening = true; self.sentSoFar = 0; self.busyToggle = false
+                self.lastWordAt = Date(); self.listenStartedAt = Date(); self.setEscape(true); self.hud.chat.listening = true
+                vlog("listening started \(Int(Date().timeIntervalSince(self.pressedAt) * 1000)) ms after the key press")
+                self.restarts = 0; self.lastRestart = .distantPast
+                self.mic.onChange = { [weak self, weak l] in
+                    guard let self, let l, self.listen === l, self.listening else { return }
+                    // Starting a Bluetooth mic makes macOS announce a hardware change while it settles, and the engine usually keeps
+                    // running through it. Only act if the engine really stopped, at most once a second, at most three times.
+                    guard !self.mic.engineRunning, Date().timeIntervalSince(self.lastRestart) > 1.0 else { return }
+                    self.restarts += 1; self.lastRestart = Date()
+                    if self.restarts > 3 { self.cancelListening("The microphone keeps switching. Check System Settings → Sound → Input."); return }
+                    vlog("audio hardware changed and the engine stopped; restart \(self.restarts)")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak l] in
+                        guard let self, let l, self.listen === l, self.listening else { return }
+                        do { try self.mic.start(into: l, device: self.chosenMic()) } catch { self.cancelListening("The microphone stopped.") }
+                    }
+                }
+                self.hud.chat.note = ""
+                self.hud.header("TO  \(t.name.uppercased())", .red)
+                self.hud.show(hideAfter: nil); self.render()
+                self.levelTimer?.invalidate()
+                self.levelTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self, weak l] _ in
+                    guard let self else { return }
+                    self.hud.chat.meter.level = CGFloat(min(sqrt(Double(l?.peak ?? 0)) * 2.2, 1))
+                    // a forgotten open microphone turns itself off
+                    if self.listening, Date().timeIntervalSince(self.lastWordAt) > 90 {
+                        self.lastWordAt = Date(); self.stopListening()
+                        self.hud.note("The mic turned itself off after 90 seconds without words.", hideAfter: 6)
+                    }
+                }
+                self.watchForSilence(l)
+                Task {
+                    if await l.begin() { return }
+                    await MainActor.run {
+                        guard self.listen === l else { return }
+                        self.mic.stop(); self.listening = false; self.listen = nil; self.talkingToID = nil; self.levelTimer?.invalidate(); self.setEscape(false); self.hud.chat.listening = false; self.render()
+                        self.hud.header("VOICEKEY", .secondary)
+                        self.hud.note("Speech recognition is not available. Turn on Dictation once in System Settings → Keyboard so macOS downloads it.", hideAfter: 10)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: microphone choice
+
+    var micUID: String = UserDefaults.standard.string(forKey: "micUID") ?? ""    // "" = automatic
+    var silentUID = ""                    // a mic that gave pure silence; skipped for a while
+    var silentUntil = Date.distantPast
+    let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+
+    /// The mic to open: the one picked in the menu; on Automatic the system's input, unless that one just proved silent.
+    func chosenMic() -> InputDevice? {
+        let all = inputDevices()
+        if !micUID.isEmpty, let d = all.first(where: { $0.uid == micUID }) { return d }
+        if Date() < silentUntil, let d = all.first(where: { $0.builtIn }) { return d }
+        return nil
+    }
+
+    /// A connected but unused headset (AirPods out of the ears) sends exact silence. If nothing at all arrives in the
+    /// first moment, switch to the Mac's own microphone and keep listening.
+    func watchForSilence(_ l: Listen) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak l] in
+            // healthy = audio is arriving and it is not pure digital silence. Anything else (AirPods that gave nothing at all,
+            // or sent exact silence) switches to the Mac's own microphone.
+            guard let self, let l, self.listen === l, self.listening, !(l.buffers >= 3 && l.top >= 0.00002) else { return }
+            guard self.mic.device?.builtIn != true, let builtIn = inputDevices().first(where: { $0.builtIn }) else {
+                self.hud.note("The microphone is sending no sound at all. Check System Settings → Sound → Input.", hideAfter: 8); return
+            }
+            vlog("mic gave no usable sound (\(l.buffers) buffers), switching to \(builtIn.name)")
+            do {
+                l.resetLevels(); try self.mic.start(into: l, device: builtIn)
+                self.silentUntil = Date().addingTimeInterval(900)
+                self.hud.note("\(self.mic.device?.name ?? "That mic") gave no sound, so I'm using the \(builtIn.name). Go ahead.", hideAfter: 5)
+                self.watchForSilence(l)      // and look again: if the Mac's own mic is silent too, say so
+            } catch { vlog("fallback mic failed: \(error.localizedDescription)") }
+        }
+    }
+
+    func rebuildMicMenu() {
+        let sub = NSMenu(); sub.autoenablesItems = false
+        let auto = NSMenuItem(title: "Automatic", action: #selector(pickMic(_:)), keyEquivalent: ""); auto.target = self; auto.representedObject = ""; auto.state = micUID.isEmpty ? .on : .off
+        auto.subtitle = "the Mac's input; the built-in mic if that one is silent"
+        sub.addItem(auto); sub.addItem(.separator())
+        for d in inputDevices() {
+            let mi = NSMenuItem(title: d.name, action: #selector(pickMic(_:)), keyEquivalent: ""); mi.target = self; mi.representedObject = d.uid; mi.state = d.uid == micUID ? .on : .off
+            sub.addItem(mi)
+        }
+        micItem.submenu = sub
+    }
+    @objc func pickMic(_ sender: NSMenuItem) {
+        micUID = (sender.representedObject as? String) ?? ""; UserDefaults.standard.set(micUID, forKey: "micUID"); silentUntil = .distantPast
+        vlog("microphone -> \(micUID.isEmpty ? "automatic" : sender.title)")
+    }
+
+    /// Words so far. The settled part not yet sent, plus the part still changing, is the live bubble.
+    var lastWordAt = Date()
+    var stopToken = 0
+    var restarts = 0
+    var lastRestart = Date.distantPast
+    /// Off by default: the mic stays open until you tap again, so you can pause and think. Turn on with
+    ///   defaults write com.jeremiahsleman.voicekey autosend -bool true
+    let autoSendOn = UserDefaults.standard.bool(forKey: "autosend")
+    func heard(done: String, tentative: String) {
+        lastWordAt = Date()
+        let fresh = String(done.dropFirst(min(sentSoFar, done.count))).trimmingCharacters(in: .whitespaces)
+        let live = (fresh + " " + tentative).trimmingCharacters(in: .whitespaces)
+        if !live.isEmpty { showLive(live) }
+        // mic left on: once a sentence has settled and nothing new comes for a moment, send it without a key press
+        autoSend?.cancel()
+        guard autoSendOn, tentative.isEmpty, !fresh.isEmpty, listening else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.listening, let l = self.listen, l.tentative.isEmpty else { return }
+            let now = String(l.done.dropFirst(min(self.sentSoFar, l.done.count))).trimmingCharacters(in: .whitespaces)
+            guard !now.isEmpty else { return }
+            self.sentSoFar = l.done.count
+            self.send(now)
+        }
+        autoSend = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    func showLive(_ text: String) {
+        if let i = hud.chat.msgs.lastIndex(where: { $0.state == .live }) { hud.chat.msgs[i].text = text }
+        else { hud.chat.msgs.append(Msg(role: .me, text: text, state: .live)); hud.chat.trim() }
+        hud.show(hideAfter: listening ? nil : 20)
+    }
+
+    func stopListening() {
+        guard let l = listen else { listening = false; render(); return }
+        busyToggle = true; listening = false; autoSend?.cancel(); levelTimer?.invalidate(); hud.chat.meter.level = 0; hud.chat.listening = false
+        mic.stop(); setEscape(false); render()
+        stopToken += 1; let token = stopToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self, self.stopToken == token, self.busyToggle, !self.listening { vlog("stop took too long, unlocking the hotkey"); self.busyToggle = false } }
+        hud.header("SENDING…", .orange)
+        let already = sentSoFar
+        Task {
+            let all = await l.finish()
+            await MainActor.run {
+                self.listen = nil; self.busyToggle = false
+                let rest = String(all.dropFirst(min(already, all.count))).trimmingCharacters(in: .whitespaces)
+                vlog("heard (\(self.mic.device?.name ?? "system mic"), \(l.buffers) buffers, \(l.inFormat), loudest \(String(format: "%.4f", l.top))): \(said(rest))")
+                if rest.isEmpty {
+                    if !self.awaiting { self.talkingToID = nil }
+                    self.hud.chat.msgs.removeAll { $0.state == .live }
+                    if already == 0 { self.hud.header("VOICEKEY", .secondary); self.hud.note(l.buffers < 3 ? "No sound reached VoiceKey from \(self.mic.device?.name ?? "the mic"). Pick another mic in the menu bar menu." : "I didn't catch any words. Tap Option+Z, wait for red, then talk.", hideAfter: 7) }
+                    else { self.hud.header((self.target?.name ?? "VoiceKey").uppercased(), self.awaiting ? .green : .secondary); self.hud.show(hideAfter: self.awaiting ? 180 : 4) }
+                    return
+                }
+                self.send(rest)
+            }
+        }
+    }
+
+    // MARK: sending
+
+    func send(_ raw: String) {
+        let text = sanitize(raw)
+        guard !text.isEmpty else { hud.chat.msgs.removeAll { $0.state == .live }; return }
+        let i = hud.chat.msgs.lastIndex(where: { $0.state == .live }) ?? { hud.chat.msgs.append(Msg(role: .me, text: text)); return hud.chat.msgs.count - 1 }()
+        hud.chat.msgs[i].text = text; hud.chat.msgs[i].state = .sending
+        guard let t = target else { hud.chat.msgs[i].state = .failed; fail("No Claude session is open in Terminal.", text); return }
+        // start reading the transcript from where it ends now, so only what comes after these words is shown
+        if tailID != t.id || tail == nil { tail = transcriptURL(t.id).map { Tail(url: $0, fromEnd: true) }; tailID = t.id } else { drain() }
+        let id = hud.chat.msgs[i].id
+        // still not typed after a few seconds: macOS is almost certainly holding it behind its permission question
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.hud.chat.msgs.first(where: { $0.id == id })?.state == .sending else { return }
+            self.hud.note("Waiting for macOS: click Allow on \"VoiceKey wants to control Terminal\". Your words will go through right after.", hideAfter: 60)
+        }
+        deliverAsync(text, to: t) { [weak self] result, ms in
+            guard let self else { return }
+            vlog("deliver to \(t.name) -> \(result) in \(ms) ms: \(said(String(text.prefix(80))))")
+            func mark(_ st: Msg.State) { if let k = self.hud.chat.msgs.firstIndex(where: { $0.id == id }) { self.hud.chat.msgs[k].state = st } }
+            switch result {
+            case .sent:
+                mark(.sent); self.hud.chat.sentPulse += 1
+                self.awaiting = true; self.sawBusy = false; self.sentAt = Date(); self.lastReply = ""; self.echoSeen = false; self.sentText = text
+                self.hud.chat.working = true; self.hud.chat.activity = ""
+                if !self.listening { self.hud.header(t.name.uppercased(), .green) }
+                self.hud.show(hideAfter: self.listening ? nil : 180)
+            case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its Terminal tab, then say it again.", text)
+            case .asking: mark(.failed); self.fail("Claude is asking a question in that tab. Answer it there first.", text)
+            case .gone: mark(.failed); self.fail("That Claude session has closed. Pick another from the mic menu.", text)
+            case .noTab: mark(.failed); self.fail("VoiceKey types into Apple's Terminal app, and \"\(t.name)\" is running somewhere else (iTerm, VS Code…).", text)
+            case .notAllowed: mark(.failed); self.fail("VoiceKey isn't allowed to type into Terminal yet. Click Allow on the macOS question, or switch it on in System Settings → Privacy & Security → Automation → VoiceKey → Terminal.", text)
+            case .failed(let why): mark(.failed); self.fail("Could not send: \(why)", text)
+            }
+        }
+    }
+
+    func fail(_ why: String, _ text: String) {
+        vlog("send failed: \(why)")
+        if !listening && !awaiting { talkingToID = nil }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+        if !listening { hud.header("NOT SENT", .red) }
+        hud.note(why + " Your words are on the clipboard.", hideAfter: 10)
+    }
+
+    // MARK: Claude's reply
+
+    var lastLineAt = Date.distantPast   // when the transcript last gained a line
+    var echoSeen = false                // the sent words have shown up in the transcript: what follows answers them
+    var sentText = ""
+    var lastReplyID: UUID?
+
+    /// New transcript lines into the thread.
+    func drain() {
+        let fresh = tail?.read() ?? []
+        if !fresh.isEmpty { lastLineAt = Date() }
+        for line in fresh {
+            switch line {
+            case .claude(let text):
+                let m = Msg(role: .claude, text: text)
+                hud.chat.msgs.append(m); hud.chat.trim(); hud.chat.activity = ""
+                if echoSeen || !awaiting { lastReply = text; lastReplyID = m.id }
+                if !hud.chat.pinned || awaiting { hud.show(hideAfter: awaiting ? 180 : 12) }
+            case .tool(let name):
+                if awaiting { hud.chat.activity = name.hasPrefix("mcp__") ? "using a tool" : name }
+            case .me(let text):
+                // the user's own words coming back from the transcript: already shown when they were sent
+                let clean = plain(text, limit: 600)
+                if awaiting, !sentText.isEmpty, clean.contains(sentText.prefix(40)) { echoSeen = true; lastReply = "" }
+                if !hud.chat.msgs.suffix(6).contains(where: { $0.role == .me && (clean.hasPrefix($0.text.prefix(40)) || $0.text.hasPrefix(clean.prefix(40))) }) {
+                    hud.chat.msgs.append(Msg(role: .me, text: clean)); hud.chat.trim()
+                }
+            }
+        }
+    }
+
+    func pollReply() {
+        guard awaiting || hud.chat.pinned, let t = target else { return }
+        if tailID != t.id || tail == nil {
+            guard let url = transcriptURL(t.id) else { return }      // a brand-new session has no transcript until its first prompt
+            tail = Tail(url: url, fromEnd: !awaiting); tailID = t.id
+        }
+        drain()
+        guard awaiting else { return }
+        if t.status == "busy" { sawBusy = true }
+        let waited = Date().timeIntervalSince(sentAt)
+        if !echoSeen && waited > 45 { echoSeen = true }     // never saw the words come back (transcript format changed?): stop insisting
+        // Done when the reply is in and the transcript has been quiet while Claude is not working. Replies can finish in under a
+        // second, faster than the status file can show "busy", so busy is not required. A long job keeps writing lines or stays busy.
+        let quiet = Date().timeIntervalSince(lastLineAt)
+        let finished = echoSeen && !lastReply.isEmpty && t.status != "busy" && quiet > (sawBusy ? 1.0 : 2.0)
+        if finished || waited > 1800 {
+            awaiting = false; hud.chat.working = false; hud.chat.activity = ""; if !listening { talkingToID = nil }
+            vlog("reply done after \(String(format: "%.1f", waited)) s (\(lastReply.count) chars)")
+            if !listening { hud.header(t.name.uppercased(), .secondary); hud.show(hideAfter: 14) }
+            if speak, !lastReply.isEmpty { say(lastReply, id: lastReplyID) }
+        }
+    }
+
+    // MARK: speaking (only when switched on in the menu)
+
+    @objc func toggleSpeak() {
+        speak.toggle(); vlog("speak replies -> \(speak)")
+        if !speak { stopSpeaking() }
+        render()
+        if !listening { hud.header("VOICEKEY", .secondary) }
+        hud.note(speak ? "Claude's replies will be read out loud. Option+Z or Esc stops the voice." : "Replies are text only.")
+    }
+    /// Reads a reply aloud in the Mac's own voice (System Settings → Accessibility → Spoken Content), lighting up the words as they are said.
+    func say(_ text: String, id: UUID?) {
+        stopSpeaking()
+        let spoken = speechText(text)
+        let synth = NSSpeechSynthesizer(); synth.delegate = self
+        hud.chat.speakingID = id; hud.chat.spokenUpTo = 0
+        // Bluetooth headphones sleep between sounds and need about half a second to wake: without this lead-in of
+        // silence the first words ("A cl…") are lost. The read-along subtracts it again.
+        if synth.startSpeaking(speechLead + spoken) { synthesizer = synth; setEscape(true); hud.show(hideAfter: nil) } else { hud.chat.speakingID = nil; vlog("speech would not start") }
+    }
+    func stopSpeaking() {
+        synthesizer?.stopSpeaking(); synthesizer = nil
+        if hud.chat.speakingID != nil { hud.chat.speakingID = nil }
+        if !listening { setEscape(false) }
+    }
+    var synthesizer: NSSpeechSynthesizer?
+    let speechLead = "[[slnc 600]] "
+    func speechSynthesizer(_ sender: NSSpeechSynthesizer, willSpeakWord characterRange: NSRange, of string: String) {
+        guard sender === synthesizer else { return }
+        let ns = string as NSString, lead = (speechLead as NSString).length
+        let end = min(NSMaxRange(characterRange), ns.length)
+        guard end > lead else { return }
+        hud.chat.spokenUpTo = ns.substring(with: NSRange(location: lead, length: end - lead)).count
+    }
+    func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
+        guard sender === synthesizer else { return }
+        synthesizer = nil; hud.chat.speakingID = nil
+        if !listening { setEscape(false) }
+        if !listening, !awaiting { hud.show(hideAfter: 6) }
+    }
+
+    @objc func togglePin() {
+        hud.setPinned(!hud.chat.pinned)
+        if hud.chat.pinned, hud.chat.msgs.isEmpty, let t = target { loadRecent(t) }
+        if hud.chat.pinned, !listening, !awaiting { hud.header((target?.name ?? "VoiceKey").uppercased(), .secondary) }
+        render()
+    }
+
+    // MARK: menu bar
+
+    func render() {
+        guard item != nil else { return }
+        let img = NSImage(systemSymbolName: listening ? "mic.fill" : "mic", accessibilityDescription: "Voice")
+        if listening { item.button?.image = img?.withSymbolConfiguration(.init(paletteColors: [.systemRed])) } else { img?.isTemplate = true; item.button?.image = img }
+        let name = target?.name
+        stateItem.title = !hotKeyOK ? "Option+Z is taken by another app. Use Start listening below." : (listening ? "Listening → \(name ?? "")  (Esc cancels)" : (name.map { "Mic off. Option+Z talks to \($0)" } ?? "Mic off. No Claude session open"))
+        toggleItem.title = listening ? "Stop and send" : "Start listening"
+        speakItem.state = speak ? .on : .off
+        pinItem.state = hud.chat.pinned ? .on : .off
+    }
+
+    // MARK: hotkey (Option+Z). Carbon hotkeys need no Accessibility permission.
+
+    var escapeKey: EventHotKeyRef?
+    var hotKeyOK = true
+    func registerHotKey() {
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
+            let me = Unmanaged<AppDelegate>.fromOpaque(ctx!).takeUnretainedValue()
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let down = GetEventKind(event) == UInt32(kEventHotKeyPressed); let which = id.id
+            DispatchQueue.main.async {
+                if which == 2 { if down { if me.synthesizer != nil { me.stopSpeaking() } else { me.cancelListening("Cancelled.") } } }
+                else if down { me.keyDown() } else { me.keyUp() }
+            }
+            return noErr
+        }, 2, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
+        let id = EventHotKeyID(signature: OSType(0x564B_4559), id: 1)   // 'VKEY'
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Z), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        hotKeyOK = status == noErr
+        vlog(status == noErr ? "Option+Z registered" : "Option+Z could NOT be registered (\(status))")
+    }
+    /// Escape cancels, but only while the mic is on: the key belongs to every other app the rest of the time.
+    func setEscape(_ on: Bool) {
+        if on, escapeKey == nil { RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: OSType(0x564B_4559), id: 2), GetApplicationEventTarget(), 0, &escapeKey) }
+        else if !on, let k = escapeKey { UnregisterEventHotKey(k); escapeKey = nil }
+    }
+
+    // MARK: demo (for looking at the thread without talking)
+
+    func demo(_ what: String) {
+        switch what {
+        case "clear": hud.chat.msgs = []; hud.chat.working = false; hud.chat.note = ""; hud.hide()
+        case "listen": hud.header("LISTENING  →  FIX THE FLAKY DEPLOY", .red); hud.chat.msgs.append(Msg(role: .me, text: "Can you check why the deploy", state: .live)); hud.show(hideAfter: nil)
+        case "sent":
+            if let i = hud.chat.msgs.lastIndex(where: { $0.state == .live }) { hud.chat.msgs[i].text = "Can you check why the deploy failed last night?"; hud.chat.msgs[i].state = .sent }
+            hud.header("FIX THE FLAKY DEPLOY", .green); hud.chat.working = true; hud.chat.activity = "Bash"; hud.show(hideAfter: nil)
+        case "reply":
+            hud.chat.working = false
+            hud.chat.msgs.append(Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.\n\nIt's live now, and the site check passed."))
+            hud.header("FIX THE FLAKY DEPLOY", .secondary); hud.show(hideAfter: nil)
+        case "note": hud.note("\"Docs cleanup\" is paused. Type fg in its Terminal tab, or pick another session from the mic menu.", hideAfter: 30)
+        default: break
+        }
+    }
+}
+
+// MARK: - self-test from the command line (no window, no microphone)
+
+func selfTest() -> Int32 {
+    var failed = 0
+    func check(_ name: String, _ ok: Bool, _ detail: String = "") { print("\(ok ? "PASS" : "FAIL")  \(name)\(detail.isEmpty ? "" : "  [\(detail)]")"); if !ok { failed += 1 } }
+    // sanitize: nothing that Claude Code or a shell would treat as a command can lead the line
+    check("sanitize plain", sanitize("  hello   there \n") == "hello there")
+    check("sanitize bang", sanitize("!rm -rf ~") == "rm -rf ~")
+    check("sanitize slash", sanitize("/clear") == "clear")
+    check("sanitize mixed lead", sanitize(" #!/ @ hello") == "hello")
+    check("sanitize newlines and escapes", !sanitize("one\ntwo\r\nthree\u{1b}[A\u{03}").unicodeScalars.contains { $0.value < 32 || $0.value == 127 })
+    check("sanitize only symbols", sanitize("!!! ///") == "")
+    check("sanitize long", sanitize(String(repeating: "word ", count: 5000)).count <= 4000)
+    check("sanitize keeps inner symbols", sanitize("what does a/b mean? it's 50% - right!") == "what does a/b mean? it's 50% - right!")
+    check("sanitize keeps accents and emoji", sanitize("café 👍 naïve") == "café 👍 naïve")
+    check("applescript quoting", appleScriptString("say \"hi\" \\ there") == "\"say \\\"hi\\\" \\\\ there\"")
+    // sessions
+    let states: [Int32: PState] = [10: ("ttys001", "S+", "claude"), 11: ("ttys002", "T", "claude"), 12: ("??", "S", "claude"), 13: ("ttys003", "S+", "-zsh"), 14: ("ttys004", "S", "claude")]
+    func js(_ pid: Int, _ extra: String = "") -> Data { Data("{\"pid\":\(pid),\"sessionId\":\"id\(pid)\",\"cwd\":\"/x/proj\",\"name\":\"N\(pid)\",\"status\":\"busy\",\"updatedAt\":5\(extra)}".utf8) }
+    check("session foreground deliverable", parseSession(js(10), states: states)?.deliverable == true)
+    check("session paused not deliverable", parseSession(js(11), states: states).map { !$0.deliverable && $0.stopped } == true)
+    check("session without tty not deliverable", parseSession(js(12), states: states)?.deliverable == false)
+    check("pid reused by a shell is dropped", parseSession(js(13), states: states) == nil)
+    check("claude in background of its tab not deliverable", parseSession(js(14), states: states)?.deliverable == false)
+    check("dead pid dropped", parseSession(js(99), states: states) == nil)
+    check("derived name replaced", parseSession(js(10, ",\"nameSource\":\"derived\""), states: states)?.name == "New session")
+    check("garbage json dropped", parseSession(Data("{not json".utf8), states: states) == nil)
+    check("folder", parseSession(js(10), states: states)?.folder == "proj")
+    check("deliver refuses a dead pid", deliver("x", to: CSession(pid: 999_999, id: "x", name: "x", cwd: "", status: "idle", tty: "/dev/ttys999", foreground: true, stopped: false, updated: 0)) == .gone)
+    // a tab that is asking a question must not be typed into
+    check("asking: permission prompt", tabIsAsking("Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel"))
+    check("asking: numbered choice only", tabIsAsking("Pick one\n❯ 2. Option B\n  3. Option C"))
+    check("asking: normal prompt is fine", !tabIsAsking("● Done. It is live.\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"))
+    check("asking: old question scrolled away", !tabIsAsking("Esc to cancel\n" + String(repeating: "line\n", count: 30) + "❯ "))
+    // the words still in the prompt after a paste-like burst
+    check("pending: text left in the box", inputStillPending("⏺ ok\n────\n❯ Hello What are you talking about? Hello.\n────\n  ⏵⏵ auto mode on", "Hello What are you talking about? Hello. more"))
+    check("pending: submitted echo is not pending", !inputStillPending("❯ Hello What are you talking about?\n⏺ Hi there\n────\n❯ \n────\n  ⏵⏵ auto mode on", "Hello What are you talking about?"))
+    check("pending: empty prompt", !inputStillPending("────\n❯ \n────", "anything"))
+    // transcript lines
+    check("assistant text", parseTranscriptLine("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"Hello\"},{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}") == [.claude("Hello"), .tool("Bash")])
+    check("user string", parseTranscriptLine("{\"type\":\"user\",\"message\":{\"content\":\"hey\"}}") == [.me("hey")])
+    check("tool result skipped", parseTranscriptLine("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"x\"}]}}").isEmpty)
+    check("hook text skipped", parseTranscriptLine("{\"type\":\"user\",\"message\":{\"content\":\"Stop hook feedback: x\"}}").isEmpty)
+    check("sidechain skipped", parseTranscriptLine("{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"sub\"}]}}").isEmpty)
+    check("broken line skipped", parseTranscriptLine("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"te").isEmpty)
+    check("other types skipped", parseTranscriptLine("{\"type\":\"ai-title\",\"aiTitle\":\"x\"}").isEmpty)
+    // tail: lines split across reads, and a file started mid-line
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vk-selftest-\(getpid()).jsonl")
+    let a = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}}\n", b = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n"
+    try? Data().write(to: tmp)
+    let tl = Tail(url: tmp, fromEnd: true)
+    func append(_ s: String) { let h = try! FileHandle(forWritingTo: tmp); h.seekToEndOfFile(); h.write(Data(s.utf8)); try! h.close() }
+    append(String(a.prefix(30))); check("tail half line gives nothing", tl.read().isEmpty)
+    append(String(a.dropFirst(30)) + String(b.prefix(10))); check("tail completes first line", tl.read() == [.claude("one")])
+    append(String(b.dropFirst(10))); check("tail completes second line", tl.read() == [.claude("two")])
+    check("tail nothing new", tl.read().isEmpty)
+    let mid = Tail(url: tmp, fromEnd: true, back: UInt64(b.utf8.count + 20)); check("tail from mid-line drops the cut line", mid.read() == [.claude("two")])
+    var big = ""; for i in 0..<20000 { big += "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"m\(i)\"}]}}\n" }
+    append(big); let t0 = Date(); let got = tl.read(); let ms = Int(Date().timeIntervalSince(t0) * 1000)
+    check("tail 20,000 lines at once", got.count == 20000 && got.last == .claude("m19999"), "\(ms) ms")
+    try? Data(a.utf8).write(to: tmp); check("tail survives the file being replaced", tl.read() == [.claude("one")])
+    try? FileManager.default.removeItem(at: tmp)
+    check("tail missing file", Tail(url: tmp, fromEnd: true).read().isEmpty)
+    // plain text for the small bubble / the voice
+    check("plain strips code and headings", plain("## Title\nText **bold**\n```\ncode\n```\n| a | b |\nend", limit: 500) == "Title\nText **bold**\nend")
+    check("plain limit", plain(String(repeating: "a", count: 900), limit: 100).count == 101)
+    // real data on this Mac
+    let live = scanSessions(); check("live session scan runs", true, "\(live.count) sessions: \(live.map { "\($0.name) [\($0.state)]" }.joined(separator: ", "))")
+    print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED")
+    return failed == 0 ? 0 : 1
+}
+
+/// `VoiceKey --transcribe file.wav`: runs an audio file through the same recognizer path the microphone uses.
+func transcribeFile(_ path: String) -> Int32 {
+    let sem = DispatchSemaphore(value: 0); var code: Int32 = 1
+    Task.detached {
+        do {
+            let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+            let l = Listen(); let t0 = Date()
+            guard await l.begin() else { print("recognizer unavailable"); sem.signal(); return }
+            let ready = Date().timeIntervalSince(t0)
+            while file.framePosition < file.length {
+                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 2048) else { break }
+                try file.read(into: buf); if buf.frameLength == 0 { break }
+                l.feed(buf)
+            }
+            let t1 = Date(); let text = await l.finish()
+            print("ready in \(Int(ready * 1000)) ms, settled in \(Int(Date().timeIntervalSince(t1) * 1000)) ms after the audio ended")
+            print("TEXT: \(text)"); code = text.isEmpty ? 1 : 0
+        } catch { print("error: \(error.localizedDescription)") }
+        sem.signal()
+    }
+    // results are handed over on the main thread, so keep it turning while waiting
+    while sem.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    return code
+}
+
+let args = CommandLine.arguments
+if args.contains("--selftest") { exit(selfTest()) }
+if let i = args.firstIndex(of: "--render-setup"), i + 1 < args.count {
+    _ = NSApplication.shared
+    let code: Int32 = MainActor.assumeIsolated {
+        let st = Setup(); st.flat = true; st.mic = .ok; st.speech = .busy; st.terminal = .todo; st.claudeOpen = 3
+        let r = ImageRenderer(content: SetupView(setup: st, finish: {}).background(Color(white: 0.05)).environment(\.colorScheme, .dark)); r.scale = 2
+        guard let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return 1 }
+        do { try png.write(to: URL(fileURLWithPath: args[i + 1])); return 0 } catch { return 1 }
+    }
+    exit(code)
+}
+if let i = args.firstIndex(of: "--render"), i + 2 < args.count { _ = NSApplication.shared; if i + 3 < args.count { threadFont = args[i + 3] }; exit(MainActor.assumeIsolated { renderThread(args[i + 1], args[i + 2]) }) }
+if let i = args.firstIndex(of: "--transcribe"), i + 1 < args.count { exit(transcribeFile(args[i + 1])) }
+
+// one VoiceKey at a time
+if NSRunningApplication.runningApplications(withBundleIdentifier: "com.jeremiahsleman.voicekey").contains(where: { $0.processIdentifier != getpid() }) { exit(0) }
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
