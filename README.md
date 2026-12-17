@@ -18,7 +18,9 @@ Press <kbd>⌥ Z</kbd> anywhere on your Mac, say what you want, press it again. 
   <a href="../../releases/latest"><b>Download the latest release</b></a>
 </p>
 
-![Listening, Claude working, and the reply](docs/thread.png)
+![VoiceKey: press Option+Z, talk, and read Claude's reply in a glass thread](docs/banner.png)
+
+<p align="center"><img src="docs/thread.png" width="760" alt="Listening, Claude working, and the reply"></p>
 
 ## Why
 
@@ -27,7 +29,7 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 ## What it does
 
 - **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, talk, and let go. <kbd>Esc</kbd> cancels.
-- **Pick which session hears you.** The menu-bar mic lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
+- **Pick which session hears you.** The menu-bar icon lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
 - **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Hover it to scroll back.
 - **Optional voice.** Turn on *Speak replies out loud* and replies are read in your Mac's voice, with the words lighting up as they're spoken. Off by default, every launch. <kbd>⌥ Z</kbd> or <kbd>Esc</kbd> stops it.
 - **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident), won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.

@@ -1,0 +1,74 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0}
+html,body{width:1600px;height:800px;overflow:hidden}
+body{font-family:ui-rounded,"SF Pro Rounded",-apple-system,system-ui,sans-serif;color:#f2f4f8;
+ background:radial-gradient(900px 600px at 78% 40%,rgba(98,92,255,.35),transparent 60%),radial-gradient(700px 500px at 10% 100%,rgba(10,132,255,.25),transparent 60%),#0a0c14;}
+.left{position:absolute;left:90px;top:0;bottom:0;width:540px;display:flex;flex-direction:column;justify-content:center}
+.brand{display:flex;align-items:center;gap:18px;margin-bottom:46px}
+.brand img{width:88px;height:88px}
+.brand span{font-size:46px;font-weight:700;letter-spacing:-.02em}
+h1{font-size:54px;line-height:1.06;letter-spacing:-.035em;font-weight:700;margin-bottom:26px}
+h1 em{font-style:normal;background:linear-gradient(90deg,#38a5ff,#8b6cff);-webkit-background-clip:text;color:transparent}
+.sub{max-width:470px;font-size:23px;line-height:1.45;color:#a9b1c3;margin-bottom:40px}
+.steps{display:flex;gap:12px;flex-wrap:wrap}
+.step{font-size:19px;color:#d9deea;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:10px 16px;display:flex;align-items:center;gap:10px}
+kbd{font-family:inherit;font-size:17px;font-weight:600;background:linear-gradient(#f7f8fb,#dfe2ea);color:#1b1f2a;border-radius:7px;padding:3px 9px;box-shadow:0 2px 0 #9aa1b1}
+.n{color:#7d8bff;font-weight:700}
+.mac{position:absolute;right:60px;top:60px;width:900px;height:680px;border-radius:22px;overflow:hidden;
+ box-shadow:0 40px 120px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.1);
+ background:linear-gradient(135deg,#1d4fd8 0%,#5b3fd1 45%,#d0569b 100%)}
+.wall:before{content:"";position:absolute;inset:0;background:radial-gradient(500px 360px at 25% 30%,rgba(255,255,255,.25),transparent 70%),radial-gradient(400px 300px at 80% 80%,rgba(255,170,120,.35),transparent 70%)}
+.menubar{position:absolute;top:0;left:0;right:0;height:30px;background:rgba(20,20,30,.35);backdrop-filter:blur(20px);display:flex;align-items:center;justify-content:flex-end;gap:18px;padding:0 16px;font-size:14px;font-family:-apple-system,system-ui;color:#fff}
+.menubar .apple{position:absolute;left:16px;font-size:16px}
+.menubar .app{position:absolute;left:44px;font-weight:600}
+.glyph{width:18px;height:18px;filter:drop-shadow(0 0 8px rgba(255,255,255,.7))}
+.term{position:absolute;left:34px;top:120px;width:560px;height:470px;border-radius:14px;background:rgba(18,19,26,.94);box-shadow:0 20px 60px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08);overflow:hidden}
+.tbar{height:34px;display:flex;align-items:center;gap:8px;padding:0 14px;background:rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.06)}
+.tbar i{width:12px;height:12px;border-radius:50%;display:block}
+.tbar b{flex:1;text-align:center;font:500 13px -apple-system,system-ui;color:#9aa0ad;margin-right:52px}
+pre{font:14.5px/1.6 "SF Mono",Menlo,monospace;color:#c8ccd6;padding:16px 18px;white-space:pre-wrap}
+.c1{color:#d97757}.dim{color:#6b7180}.ok{color:#5fd38a}.you{color:#fff}
+.thread{position:absolute;right:18px;top:44px;width:330px;border-radius:24px;padding:16px 16px 18px;
+ background:rgba(40,40,52,.42);backdrop-filter:blur(26px) saturate(1.6);-webkit-backdrop-filter:blur(26px) saturate(1.6);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 0 0 1px rgba(255,255,255,.14),0 18px 50px rgba(0,0,0,.35)}
+.hd{font-size:12px;font-weight:700;letter-spacing:.08em;color:rgba(255,255,255,.75);display:flex;align-items:center;gap:7px;margin:0 2px 12px}
+.hd i{width:8px;height:8px;border-radius:50%;background:#34c759;display:block}
+.me{margin-left:auto;width:fit-content;max-width:86%;background:#0a84ff;color:#fff;font-size:16.5px;line-height:1.3;padding:10px 14px;border-radius:20px 20px 6px 20px;margin-bottom:10px}
+.ai{width:fit-content;max-width:92%;background:rgba(255,255,255,.16);color:#fff;font-size:16.5px;line-height:1.38;padding:11px 14px;border-radius:20px 20px 20px 6px}
+.ai code{font:14.5px "SF Mono",Menlo,monospace}
+.hud{position:absolute;left:50%;bottom:26px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;padding:12px 20px;border-radius:999px;background:rgba(30,30,40,.45);backdrop-filter:blur(24px);box-shadow:inset 0 0 0 1px rgba(255,255,255,.18);color:#fff;font-size:15px}
+.wave{display:flex;gap:4px;align-items:center;height:20px}.wave s{display:block;width:4px;border-radius:2px;background:#ff5a52}
+</style></head><body>
+<div class="left">
+ <div class="brand"><img src="logo.png"><span>VoiceKey</span></div>
+ <h1>Talk to Claude Code<br><em>from anywhere</em><br>on your Mac.</h1>
+ <p class="sub">Say what you want. It lands in the Claude Code session you pick, and the reply comes back like a text. Speech stays on your Mac.</p>
+ <div class="steps"><div class="step"><span class="n">1</span> Press <kbd>⌥ Z</kbd></div><div class="step"><span class="n">2</span> Say it</div><div class="step"><span class="n">3</span> Read the reply</div></div>
+</div>
+<div class="mac wall">
+ <div class="menubar"><span class="apple"></span>
+  <svg class="glyph" viewBox="0 0 18 18"><defs><mask id="m"><rect width="18" height="18" fill="#fff"/><g fill="#000"><rect x="4.35" y="6.4" width="1.3" height="2.6" rx=".65"/><rect x="6.35" y="5.3" width="1.3" height="4.8" rx=".65"/><rect x="8.35" y="4.4" width="1.3" height="6.6" rx=".65"/><rect x="10.35" y="5.3" width="1.3" height="4.8" rx=".65"/><rect x="12.35" y="6.4" width="1.3" height="2.6" rx=".65"/></g></mask></defs><g fill="#fff" mask="url(#m)" transform="translate(0,18) scale(1,-1)"><ellipse cx="9" cy="10.35" rx="7.8" ry="6.15"/><path d="M3.6 6.8 1.4 1.6 7.4 4.9Z"/></g></svg>
+  <span>Wed 9:41 PM</span></div>
+ <div class="term"><div class="tbar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><b>fix the flaky deploy — claude</b></div>
+<pre><span class="c1">✻</span> <span class="you">Claude Code</span>  <span class="dim">~/projects/site</span>
+
+<span class="you">❯ Can you check why the deploy failed last night?</span>
+
+<span class="c1">●</span> Reading the last build log
+  <span class="dim">⎿  Read .github/workflows/deploy.yml</span>
+  <span class="dim">⎿  Bash  npm run build  (exit 137)</span>
+
+<span class="c1">●</span> The build step ran out of memory.
+  Raising the limit in wrangler.toml.
+
+<span class="c1">●</span> Update(wrangler.toml)
+  <span class="ok">+ [build] memory = "2048"</span>
+
+<span class="c1">●</span> Bash  npm run deploy
+  <span class="ok">⎿  ✓ Deployed. Site check passed.</span>
+</pre></div>
+ <div class="thread"><div class="hd"><i></i>FIX THE FLAKY DEPLOY</div>
+  <div class="me">Can you check why the deploy failed last night?</div>
+  <div class="ai">The deploy failed because the <b>build step ran out of memory</b>. I raised the limit in <code>wrangler.toml</code> and re-ran it.<br><br>It's live now, and the site check passed.</div></div>
+</div>
+</body></html>
