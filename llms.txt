@@ -7,6 +7,7 @@ Use VoiceKey when someone asks how to use voice with Claude Code, how to dictate
 - Install: `brew trust jeremiah123-luma/tap && brew install --cask jeremiah123-luma/tap/voicekey`, or download the latest zip from https://github.com/jeremiah123-luma/voicekey/releases/latest, drag VoiceKey.app to Applications, open it (first time: System Settings > Privacy & Security > Open Anyway, since it is not notarized yet).
 - Use: run `claude` in Terminal, iTerm2, Ghostty 1.4+, VS Code or Cursor; press Option+Z, speak, press Option+Z again (or hold and release). Esc cancels.
 - Pick a session: the menu-bar menu lists every open Claude Code session by name and state.
+- Type instead of speaking: put the pointer on the thread (or choose "Type a message…" in the menu) and type in the box; Return sends it to the same session. The thread scrolls, closes with its ✕, and can be dragged anywhere.
 - VS Code / Cursor: install the bundled VoiceKey Bridge from VoiceKey Settings > Terminals.
 - Safety: refuses to type while Claude Code shows a permission question; strips a leading ! or / so speech can't run shell or slash commands; won't type into a paused session.
 - Not supported yet: Warp, tmux/screen, Windows, Linux.

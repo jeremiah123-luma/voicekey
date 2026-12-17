@@ -22,6 +22,8 @@ Press <kbd>⌥ Z</kbd> anywhere on your Mac, say what you want, press it again. 
 
 <p align="center"><img src="docs/thread.png" width="760" alt="Listening, Claude working, and the reply"></p>
 
+<p align="center"><img src="docs/typing.png" width="400" alt="The thread with the typing box and the close button"></p>
+
 ## Why
 
 Claude Code lives in a terminal. When you're reading docs, looking at a design, or walking around thinking, switching back to type a prompt breaks the flow. VoiceKey lets you speak to the session from wherever you are and read (or hear) the answer without leaving what you're doing.
@@ -31,7 +33,9 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 - **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, speak, and let go. <kbd>Esc</kbd> cancels. Change the shortcut in Settings.
 - **Works where you run Claude.** Terminal, iTerm2, Ghostty (1.4 or later), VS Code and Cursor.
 - **Pick which session hears you.** The menu-bar icon lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
-- **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Hover it to scroll back.
+- **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Scroll it to read back; it stays where you put it while new messages arrive, and an arrow takes you back to the newest.
+- **Type when you can't speak.** Put the pointer on the thread and a box appears to type a message in, before or after you speak. <kbd>Return</kbd> sends it to the same session. The box steps aside while the microphone is on.
+- **Out of your way.** The thread hides by itself when you're done. The ✕ closes it right away, and you can drag it anywhere on the screen. Drop it back near the corner and it snaps home.
 - **Optional voice.** Turn on *Speak replies out loud* and replies are read in your Mac's voice, with the words lighting up as they're spoken. Off by default, every launch. <kbd>⌥ Z</kbd> or <kbd>Esc</kbd> stops it.
 - **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident). It checks two ways: Claude Code's own "waiting for an answer" status, and what the tab shows. In Ghostty, VS Code and Cursor it can't see the screen, so it also waits while Claude is in the middle of a step. It won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.
 - **Private.** Speech recognition is Apple's on-device model. Audio never leaves your Mac, and the log keeps timings only, never your words.
@@ -65,7 +69,7 @@ Turn on **Open at Login** in the menu if you want it there every time.
 
 ## Settings
 
-The menu-bar menu has which session hears you, start listening, keep the conversation open, speak replies, microphone, and open at login.
+The menu-bar menu has which session hears you, start listening, type a message, keep the conversation open, speak replies, microphone, and open at login.
 
 **Settings…** (<kbd>⌘ ,</kbd> in the menu) has the shortcut (click it and press a new one), hold to speak, sending automatically after a pause, which terminals are ready, the rounded font, and word logging.
 
@@ -118,6 +122,12 @@ cd voicekey
 
 **How do I talk to Claude Code with my voice on a Mac?**
 Install VoiceKey, start Claude Code in your terminal (`claude`), press <kbd>⌥ Z</kbd>, speak, and press it again. Your words are typed into the session and sent; the reply appears in VoiceKey's thread.
+
+**Can I type instead of speaking?**
+Yes. Put the pointer on the thread, or choose **Type a message…** in the menu, and type in the box that appears. <kbd>Return</kbd> sends it to the session you picked, through the same safety checks as spoken words. <kbd>Esc</kbd> gives the keyboard back to the app you were in. Slash commands and `!` shell lines are not sent from there; type those in the terminal.
+
+**How do I close the thread or move it?**
+Click the ✕ that appears when the pointer is on it, or drag it somewhere else. It comes back when you press <kbd>⌥ Z</kbd> again, and when the reply you were waiting for is finished.
 
 **Does Claude Code have voice input built in?**
 Claude Code has its own dictation for the prompt you're typing in ([docs](https://code.claude.com/docs/en/voice-dictation)). VoiceKey works from any app, without switching to the terminal first, lets you pick which of several open sessions hears you, and shows (or reads) the reply where you are.

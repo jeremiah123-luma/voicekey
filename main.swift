@@ -226,7 +226,16 @@ enum Delivery: Equatable { case sent, paused, asking, midStep, noTab, notAllowed
 /// True when the bottom of a Claude tab shows a question with choices (a permission prompt, a picker).
 /// Typing there would not be a message: Return would pick whatever choice is highlighted.
 func tabIsAsking(_ contents: String) -> Bool {
-    let tail = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).joined(separator: "\n")
+    var last = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).map(String.init)
+    // Claude Code only draws its prompt box (two divider lines with "❯" between them) when it is waiting for a message.
+    // With the box at the bottom, anything above it is history: an old question, or output that happens to say "(y/n)".
+    let dividers = last.indices.filter { last[$0].trimmingCharacters(in: .whitespaces).hasPrefix("──") }
+    if dividers.count >= 2 {
+        let top = dividers[dividers.count - 2], bottom = dividers[dividers.count - 1]
+        let first = top + 1 < bottom ? last[top + 1].trimmingCharacters(in: .whitespaces) : ""
+        if first.hasPrefix("❯"), first.range(of: "^❯\\s*\\d+\\.\\s", options: .regularExpression) == nil { last = Array(last[top...]) }
+    }
+    let tail = last.joined(separator: "\n")
     let low = tail.lowercased()
     if ["esc to cancel", "enter to select", "enter to confirm", "(y/n)", "[y/n]", "do you want to proceed?"].contains(where: low.contains) { return true }
     let lines = tail.split(separator: "\n").map(String.init)
@@ -248,6 +257,17 @@ func notSafeNow(_ s: CSession) -> Delivery? {
     guard let st = processStates([s.pid])[s.pid], isClaude(st.comm) else { return .gone }
     guard st.stat.contains("+"), !st.stat.contains("T") else { return .paused }
     if sessionWaiting(s.pid) { return .asking }
+    return nil
+}
+
+/// Why something typed into the card's box is not sent, or nil when it can go. VoiceKey sends messages, never commands:
+/// a leading "/" or "!" would lose its meaning on the way (it is stripped like everything else that could run something),
+/// so say so and leave the words in the box.
+func typedRefusal(_ raw: String) -> String? {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasPrefix("/") { return "Slash commands like \(text.split(separator: " ").first.map(String.init) ?? "/clear") only work typed in the terminal itself. VoiceKey sends messages, not commands." }
+    if text.hasPrefix("!") { return "A line starting with ! runs a shell command, so VoiceKey won't send it. Type it in the terminal itself." }
+    if sanitize(text).isEmpty { return "There is nothing in that to send as a message." }
     return nil
 }
 
@@ -996,9 +1016,26 @@ final class Chat: ObservableObject {
     @Published var sentPulse = 0           // each send sweeps a light around the edge once
     @Published var speakingID: UUID?       // the reply being read aloud
     @Published var spokenUpTo = 0          // characters of it already read
+    @Published var hover = false           // the pointer is over the card: the typing box and the close button appear
+    @Published var draft = ""              // what has been typed into the box and not sent yet
+    @Published var typing = false          // the typing box has the keyboard
+    @Published var canType = true          // false when no session can take a message
+    @Published var focusRequest = 0        // bumped to put the keyboard into the typing box
+    @Published var jumpRequest = 0         // bumped to scroll back down to the newest message
+    @Published var atBottom = true         // the thread is scrolled all the way down (new messages follow only then)
+    @Published var unseen = 0              // messages that arrived while scrolled up
+    @Published var atTop = true            // …and all the way up (the edges fade where there is more to read)
+    var boxFrame = CGRect.zero             // where the typing box sits in the panel
+    var scrollY: CGFloat = 0               // for tests: how far the thread is scrolled
+    var scrollMax: CGFloat = 0
+    var onSend: (String) -> Void = { _ in }
+    var onClose: () -> Void = {}
+    var onFocus: (Bool) -> Void = { _ in }
     var flat = false                       // solid background, for rendering the thread to a picture
     let meter = Meter()
     func trim() { if msgs.count > 60 { msgs.removeFirst(msgs.count - 60) } }
+    /// The typing box shows when the pointer is on the card, or it is in use. Never while the microphone is on.
+    var boxShown: Bool { !listening && (hover || typing || !draft.isEmpty) }
 }
 
 /// The microphone level. Kept apart from Chat so ten updates a second redraw only the wave, not the whole thread.
@@ -1158,9 +1195,15 @@ struct SendGlow: View {
     }
 }
 
+/// What the scroll view reports: where it is, and how much there is to scroll.
+struct ScrollSpot: Equatable { var y: CGFloat; var content: CGFloat; var box: CGFloat; var room: CGFloat { max(0, content - box) } }
+
 struct ThreadView: View {
     @ObservedObject var chat: Chat
-    var visible: [Msg] { chat.pinned ? chat.msgs : Array(chat.msgs.suffix(14)) }
+    @FocusState private var boxFocused: Bool
+    var visible: [Msg] { chat.msgs }
+    var ready: Bool { chat.canType && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    func submit() { if ready { chat.onSend(chat.draft) } }
     /// The bubbles, then the thinking pill.
     var list: some View {
         VStack(spacing: 6) {
@@ -1178,6 +1221,92 @@ struct ThreadView: View {
             Color.clear.frame(height: 0.5).id("end")
         }
     }
+    /// The thread, scrollable. New messages pull it down only while it is already at the bottom: once you scroll up to
+    /// read, it stays where you put it, and a small pill offers the way back down.
+    var scroller: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) { list }
+                .scrollIndicators(.automatic)
+                .defaultScrollAnchor(.bottom)
+                .onScrollGeometryChange(for: ScrollSpot.self) { g in ScrollSpot(y: g.contentOffset.y, content: g.contentSize.height, box: g.containerSize.height) } action: { old, now in
+                    chat.scrollY = now.y; chat.scrollMax = now.room
+                    if old.content != now.content || old.box != now.box {
+                        // the thread grew or shrank: follow it only if it was at the bottom
+                        if chat.atBottom { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                    } else {
+                        // it was scrolled, by hand or by the line above
+                        let bottom = now.room - now.y < 24
+                        if bottom != chat.atBottom { chat.atBottom = bottom }
+                        if bottom, chat.unseen != 0 { chat.unseen = 0 }
+                    }
+                    let top = now.y < 6
+                    if top != chat.atTop { chat.atTop = top }
+                }
+                // bubbles fade out at an edge when there is more beyond it
+                .mask(VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(chat.atTop ? 1 : 0), .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(chat.atBottom ? 1 : 0)], startPoint: .top, endPoint: .bottom).frame(height: 16)
+                })
+                .frame(maxHeight: chat.pinned ? 520 : 380).fixedSize(horizontal: false, vertical: true)
+                .onChange(of: chat.msgs) { old, new in
+                    if let last = new.last, last.id != old.last?.id {
+                        // something of mine always comes into view; Claude's only counts up while I am reading further up
+                        if last.role == .me { chat.atBottom = true; chat.unseen = 0; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                        else if !chat.atBottom { chat.unseen += 1 }
+                    }
+                }
+                .onChange(of: chat.jumpRequest) { _, _ in
+                    chat.atBottom = true; chat.unseen = 0
+                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+                .overlay(alignment: .bottom) {
+                    if !chat.atBottom {
+                        Button { chat.jumpRequest += 1 } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down").font(.system(size: 9, weight: .bold))
+                                if chat.unseen > 0 { Text(chat.unseen == 1 ? "1 new" : "\(chat.unseen) new").font(tf(10.5, .semibold)) }
+                            }
+                            .foregroundStyle(.primary).padding(.horizontal, chat.unseen > 0 ? 10 : 7).padding(.vertical, 6)
+                            .background(.regularMaterial, in: Capsule()).overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain).padding(.bottom, 6).help("Back to the newest message").accessibilityLabel("Back to the newest message")
+                        .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .bottom)))
+                    }
+                }
+        }
+    }
+    /// A bubble to type in. It appears when the pointer is on the card, before or after speaking, never while the mic is on.
+    var typingBox: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            Group {
+                if chat.flat {
+                    Text(chat.draft.isEmpty ? "Type a message" : chat.draft).foregroundStyle(chat.draft.isEmpty ? Color.secondary : Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField(chat.canType ? "Type a message" : "No Claude session to type to", text: $chat.draft, axis: .vertical)
+                        .textFieldStyle(.plain).lineLimit(1...5).focused($boxFocused)
+                        .onSubmit { submit() }
+                        .onExitCommand { chat.onFocus(false) }          // Esc hands the keyboard back
+                        .disabled(!chat.canType)
+                }
+            }
+            .font(tf(13.5)).padding(.vertical, 4)
+            Button(action: submit) {
+                Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 24, height: 24).background(Color.accentColor.opacity(ready ? 1 : 0.3), in: Circle())
+            }
+            .buttonStyle(.plain).disabled(!ready).help("Send (Return)").accessibilityLabel("Send")
+        }
+        .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
+        .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.accentColor.opacity(chat.typing ? 0.6 : 0), lineWidth: 1))
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chat.boxFrame = $0 }
+        .onChange(of: chat.focusRequest) { _, _ in boxFocused = true }
+        .onChange(of: chat.typing) { _, on in if !on { boxFocused = false } }
+        .transition(.asymmetric(insertion: .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity), removal: .opacity))
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
@@ -1185,21 +1314,22 @@ struct ThreadView: View {
                 Text(chat.header).font(tf(10.5, .semibold)).tracking(0.6).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 4)
                 if chat.listening { Wave(meter: chat.meter, color: .red).transition(.opacity.combined(with: .scale(scale: 0.6, anchor: .trailing))) }
-            }
-            if !visible.isEmpty || chat.working {
-                if chat.flat { list } else {
-                    ScrollViewReader { proxy in
-                        ScrollView(.vertical, showsIndicators: false) { list }
-                            .frame(maxHeight: chat.pinned ? 520 : 380).fixedSize(horizontal: false, vertical: true)
-                            .onChange(of: chat.msgs) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-                            .onChange(of: chat.working) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-                            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+                if chat.hover {
+                    Button { chat.onClose() } label: {
+                        Image(systemName: "xmark").font(.system(size: 8, weight: .heavy)).foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18).background(Color.primary.opacity(0.12), in: Circle()).contentShape(Circle().inset(by: -4))
                     }
+                    .buttonStyle(.plain).help("Close").accessibilityLabel("Close the conversation").transition(.opacity.combined(with: .scale(scale: 0.6)))
                 }
+            }
+            .frame(height: 18)
+            if !visible.isEmpty || chat.working {
+                if chat.flat { list } else { scroller }
             }
             if !chat.note.isEmpty {
                 Text(chat.note).font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).transition(.opacity)
             }
+            if chat.boxShown { typingBox }
         }
         .padding(14)
         .frame(width: 372, alignment: .leading)
@@ -1215,12 +1345,11 @@ struct ThreadView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: chat.working)
         .animation(.easeOut(duration: 0.2), value: chat.listening)
         .animation(.easeOut(duration: 0.2), value: chat.note)
+        .animation(.easeOut(duration: 0.18), value: chat.boxShown)
+        .animation(.easeOut(duration: 0.15), value: chat.hover)
+        .animation(.easeOut(duration: 0.18), value: chat.atBottom)
+        .animation(.easeOut(duration: 0.18), value: chat.atTop)
     }
-}
-
-struct CardHeight: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 /// The thread at the top of a tall, see-through panel. The panel never changes size (resizing a window while SwiftUI
@@ -1231,42 +1360,106 @@ struct HudRoot: View {
     var body: some View {
         VStack(spacing: 0) {
             ThreadView(chat: chat)
-                .background(GeometryReader { g in Color.clear.preference(key: CardHeight.self, value: g.size.height) })
+                // how tall the card is right now: the panel takes the mouse only over that part
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in onHeight(h) }
             Spacer(minLength: 0)
         }
         .frame(width: Hud.size.width, height: Hud.size.height, alignment: .top)
-        .onPreferenceChange(CardHeight.self) { h in onHeight(h) }
     }
 }
 
-/// The floating panel that holds the thread. The mouse passes through it, except over the card itself (so it can scroll).
+/// The panel may take the keyboard, but only for the typing box (see `becomesKeyOnlyIfNeeded`), and never becomes the main window.
+final class HudPanel: NSPanel {
+    var wantsKeyboard: () -> Bool = { false }
+    override var canBecomeKey: Bool { isKeyWindow || wantsKeyboard() }
+    override var canBecomeMain: Bool { false }
+}
+/// A click on the card counts even though VoiceKey is never the active app.
+final class HudHost: NSHostingView<HudRoot> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The floating panel that holds the thread. The mouse passes through it, except over the card itself (so it can scroll,
+/// be typed in, closed, and dragged somewhere else).
 final class Hud {
-    static let size = CGSize(width: 408, height: 640)
+    static let size = CGSize(width: 408, height: 720)
     let panel: NSPanel
     let chat = Chat()
     var hideWork: DispatchWorkItem?
     var visible = false
     var cardHeight: CGFloat = 0
     var mouseTimer: Timer?
+    var dismissed = false               // closed with the ✕: stays away until asked for, or until the awaited reply is in
+    var placing = false                 // the panel is being moved by `place`, not by a drag
+    var hoverOffAt: Date?
+    var keyboardAsked = false           // "Type a message…" was chosen: the panel may take the keyboard without a click
+    /// The pointer is on the typing box (its frame is in the panel's own coordinates, measured from the top left).
+    var mouseInBox: Bool {
+        guard visible, chat.boxShown, chat.canType else { return false }
+        let m = NSEvent.mouseLocation, f = panel.frame
+        return chat.boxFrame.insetBy(dx: -2, dy: -2).contains(CGPoint(x: m.x - f.minX, y: f.maxY - m.y))
+    }
 
     init() {
-        panel = NSPanel(contentRect: NSRect(origin: .zero, size: Hud.size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = HudPanel(contentRect: NSRect(origin: .zero, size: Hud.size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.level = .statusBar; panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.becomesKeyOnlyIfNeeded = true
-        let host = NSHostingView(rootView: HudRoot(chat: chat, onHeight: { _ in }))
+        panel.isMovableByWindowBackground = true
+        let host = HudHost(rootView: HudRoot(chat: chat, onHeight: { _ in }))
         host.sizingOptions = []
         panel.contentView = host
         host.rootView = HudRoot(chat: chat, onHeight: { [weak self] h in self?.cardHeight = h })
+        // Clicking a bubble, the ✕ or the scroll bar must not take the keyboard away from the app being typed in:
+        // only a click in the typing box does, or the menu's "Type a message…".
+        (panel as? HudPanel)?.wantsKeyboard = { [weak self] in self.map { $0.keyboardAsked || $0.mouseInBox } ?? false }
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { [weak self] _ in self?.keyChanged() }
+        nc.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in self?.keyChanged() }
+        nc.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in self?.moved() }
     }
 
-    /// Top right of the screen the pointer is on, under the menu bar. Only moves when the screen changes.
+    // MARK: where it sits
+
+    /// The corner it lives in unless it has been dragged: top right of that screen, under the menu bar.
+    func home(_ v: NSRect) -> NSPoint { NSPoint(x: v.maxX - Hud.size.width + 4, y: v.maxY - Hud.size.height - 2) }
+    /// How far it has been dragged from that corner (kept between launches).
+    var offset: CGSize {
+        get { let d = UserDefaults.standard; return CGSize(width: d.double(forKey: "cardDX"), height: d.double(forKey: "cardDY")) }
+        set { let d = UserDefaults.standard; d.set(Double(newValue.width), forKey: "cardDX"); d.set(Double(newValue.height), forKey: "cardDY") }
+    }
+    /// Never off the screen: the whole width stays on it, and the top of the card stays below the menu bar and well above the bottom.
+    static func clamp(_ origin: NSPoint, in v: NSRect, card: CGFloat = 0) -> NSPoint {
+        let x = min(max(origin.x, v.minX - 14), v.maxX - size.width + 14)
+        let room = min(max(card + 6, 300), v.height)          // the card as it is now fits; a short one keeps room to grow
+        let top = min(max(origin.y + size.height, v.minY + room), v.maxY - 2)
+        return NSPoint(x: x, y: top - size.height)
+    }
+    var screenFrame: NSRect? {
+        (NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+    }
+    /// On the screen the pointer is on. Only moves when the screen changes.
     func place() {
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens.first
-        guard let v = screen?.visibleFrame else { return }
-        let f = NSRect(x: v.maxX - Hud.size.width + 4, y: v.maxY - Hud.size.height - 2, width: Hud.size.width, height: Hud.size.height)
-        if f != panel.frame { panel.setFrame(f, display: false) }
+        guard let v = screenFrame else { return }
+        let h = home(v), o = offset
+        let f = NSRect(origin: Hud.clamp(NSPoint(x: h.x + o.width, y: h.y + o.height), in: v, card: cardHeight), size: Hud.size)
+        if f != panel.frame { placing = true; panel.setFrame(f, display: false); placing = false }
+    }
+    /// Dragged by hand: remember where. Let go close to the corner and it snaps back there.
+    func moved() {
+        guard !placing, visible, let v = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let h = home(v), f = panel.frame
+        var o = CGSize(width: f.minX - h.x, height: f.minY - h.y)
+        if abs(o.width) < 14 && abs(o.height) < 14 { o = .zero }
+        if o != offset { offset = o }
+    }
+    /// After a drag ends, pull it back onto the screen (or into the corner) if it was left hanging off.
+    func settle() {
+        guard visible, NSEvent.pressedMouseButtons == 0, let v = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let h = home(v), o = offset
+        let want = Hud.clamp(NSPoint(x: h.x + o.width, y: h.y + o.height), in: v, card: cardHeight)
+        if want != panel.frame.origin { placing = true; panel.setFrameOrigin(want); placing = false; offset = CGSize(width: want.x - h.x, height: want.y - h.y) }
     }
     var cardRect: NSRect {
         let f = panel.frame
@@ -1274,41 +1467,93 @@ final class Hud {
     }
     var mouseOverCard: Bool { visible && cardHeight > 0 && NSMouseInRect(NSEvent.mouseLocation, cardRect, false) }
 
+    // MARK: showing and hiding
+
     /// Bring the thread up. `hideAfter` nil keeps it until something else hides it; ignored while kept open.
+    /// After the ✕ it stays away, unless `wake` was called first (the hotkey, the menu, a notice).
     func show(hideAfter: TimeInterval?) {
+        guard !dismissed else { return }
         hideWork?.cancel()
         if !visible {
             visible = true; place(); panel.alphaValue = 1; panel.orderFrontRegardless()
+            chat.atBottom = true; chat.unseen = 0; chat.jumpRequest += 1      // it always opens on the newest message
             mouseTimer?.invalidate()
-            mouseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                let over = self.mouseOverCard
-                if self.panel.ignoresMouseEvents == over { self.panel.ignoresMouseEvents = !over }
-            }
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)      // also while a drag or a menu is tracking the mouse
+            mouseTimer = t
         }
-        if !chat.shown { DispatchQueue.main.async { self.chat.shown = true } }
+        if !chat.shown { DispatchQueue.main.async { if self.visible { self.chat.shown = true } } }
         guard let hideAfter, !chat.pinned else { return }
         let work = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + hideAfter, execute: work)
     }
+    /// Thirty times a second while it is up: does the pointer sit on the card?
+    func tick() {
+        let over = mouseOverCard
+        if panel.ignoresMouseEvents == over { panel.ignoresMouseEvents = !over }
+        if over { hoverOffAt = nil; if !chat.hover { chat.hover = true } }
+        else if chat.hover {
+            // the typing box and the ✕ linger a moment, so brushing the edge does not make them flicker
+            if hoverOffAt == nil { hoverOffAt = Date() } else if Date().timeIntervalSince(hoverOffAt!) > 0.45 { chat.hover = false; hoverOffAt = nil; settle() }
+        }
+    }
+    /// In use right now: being read, scrolled, or typed in. It is not taken away then.
+    var inUse: Bool { mouseOverCard || chat.typing || !chat.draft.isEmpty }
     func hide() {
         guard visible, !chat.pinned else { return }
-        // still being read or scrolled: wait until the pointer leaves the card
-        if mouseOverCard { show(hideAfter: 2); return }
-        visible = false; chat.shown = false
+        if inUse { show(hideAfter: 2); return }
+        close()
+    }
+    private func close() {
+        hideWork?.cancel()
+        guard visible else { return }
+        visible = false; chat.shown = false; chat.hover = false; hoverOffAt = nil
+        if panel.isKeyWindow {      // the keyboard goes back to the app underneath now, not when the closing motion ends
+            panel.makeFirstResponder(nil); panel.orderOut(nil); panel.orderFrontRegardless()
+            if chat.typing { chat.typing = false }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self, !self.visible else { return }
             self.panel.orderOut(nil); self.chat.note = ""
             self.mouseTimer?.invalidate(); self.mouseTimer = nil; self.panel.ignoresMouseEvents = true
         }
     }
+    /// The ✕: out of the way now, pinned or not. What was typed and not sent is kept for next time.
+    func dismiss() {
+        dismissed = true; chat.pinned = false
+        close()
+    }
+    /// Something the person did (the hotkey, the menu) or needs to see (a notice): the card may come back.
+    func wake() { dismissed = false }
     func setPinned(_ on: Bool) {
-        chat.pinned = on
+        wake(); chat.pinned = on
         if on { show(hideAfter: nil) } else { show(hideAfter: 4) }
     }
     func header(_ text: String, _ color: Color) { chat.header = text; chat.headerColor = color }
-    func note(_ text: String, hideAfter: TimeInterval = 4) { chat.note = text; show(hideAfter: hideAfter) }
+    func note(_ text: String, hideAfter: TimeInterval = 4) { wake(); chat.note = text; show(hideAfter: hideAfter) }
+
+    // MARK: the typing box
+
+    func keyChanged() {
+        let on = panel.isKeyWindow
+        if chat.typing != on { chat.typing = on }
+        if !on, visible, !chat.pinned, hideWork == nil || hideWork!.isCancelled { show(hideAfter: 6) }
+    }
+    /// Put the keyboard in the typing box (the menu's "Type a message…", or a click on the box).
+    func focusBox() {
+        wake(); show(hideAfter: nil)
+        keyboardAsked = true; panel.makeKey(); keyboardAsked = false
+        DispatchQueue.main.async { self.chat.focusRequest += 1 }
+    }
+    /// Hand the keyboard back to whatever app had it.
+    func dropKeyboard() {
+        guard panel.isKeyWindow else { return }
+        panel.makeFirstResponder(nil)
+        panel.orderOut(nil)
+        if visible { panel.orderFrontRegardless() }
+        if chat.typing { chat.typing = false }
+    }
 }
 
 /// `VoiceKey --render out.png <state>`: draws the thread to a picture, so the look can be checked with the screen off.
@@ -1328,6 +1573,14 @@ final class Hud {
     case "failed":
         chat.header = "NOT SENT"; chat.headerColor = .red
         chat.msgs = [Msg(role: .me, text: "Push it to GitHub", state: .failed)]; chat.note = "Claude is asking a question in that tab. Answer it there first. Your words are on the clipboard."
+    case "typing":      // the pointer is on the card: the typing box and the ✕ are there
+        chat.hover = true; chat.typing = true; chat.draft = "And roll it back if the check fails"
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?"),
+                     Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.\n\nIt's live now, and the site check passed.")]
+    case "hover":
+        chat.hover = true
+        chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?"),
+                     Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.")]
     default:
         chat.msgs = [Msg(role: .me, text: "Can you check why the deploy failed last night?"),
                      Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.\n\nIt's live now, and the site check passed.")]
@@ -1767,6 +2020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
     let speakItem = NSMenuItem(title: "Speak replies out loud", action: #selector(toggleSpeak), keyEquivalent: "")
     let pinItem = NSMenuItem(title: "Keep conversation open", action: #selector(togglePin), keyEquivalent: "")
+    let typeItem = NSMenuItem(title: "Type a message…", action: #selector(typeMessage), keyEquivalent: "")
     let setupItem = NSMenuItem(title: "Set up VoiceKey…", action: #selector(showSetup), keyEquivalent: "")
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     @objc func toggleLogin() {
@@ -1847,15 +2101,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
         stateItem.isEnabled = false; talkHeader.isEnabled = false
         toggleItem.target = self; settingsItem.target = self
-        speakItem.target = self; pinItem.target = self
+        speakItem.target = self; pinItem.target = self; typeItem.target = self
         menu.addItem(stateItem); menu.addItem(.separator())
         menu.addItem(talkHeader); menu.addItem(.separator())
         setupItem.target = self
-        menu.addItem(toggleItem); menu.addItem(pinItem); menu.addItem(speakItem); menu.addItem(micItem); menu.addItem(.separator())
+        menu.addItem(toggleItem); menu.addItem(typeItem); menu.addItem(pinItem); menu.addItem(speakItem); menu.addItem(micItem); menu.addItem(.separator())
         loginItem.target = self
         menu.addItem(settingsItem); menu.addItem(setupItem); menu.addItem(loginItem); menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit VoiceKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
+        installEditMenu()
+        hud.chat.onSend = { [weak self] text in self?.sendTyped(text) }
+        hud.chat.onClose = { [weak self] in self?.closeCard() }
+        hud.chat.onFocus = { [weak self] on in if on { self?.hud.focusBox() } else { self?.hud.dropKeyboard() } }
 
         registerHotKey()
         let dn = DistributedNotificationCenter.default()
@@ -1924,7 +2182,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.dump"), object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             vlog("dump listening=\(self.listening) mic=\(self.mic.running) speak=\(self.speak) pinned=\(self.hud.chat.pinned) awaiting=\(self.awaiting) target=\(self.target?.name ?? "none") sessions=\(self.sessions.map { "\($0.name)[\($0.state)]" }) msgs=\(self.hud.chat.msgs.count) buffers=\(self.listen?.buffers ?? -1) loudest=\(self.listen?.top ?? -1) panel=\(self.hud.panel.frame)")
+            let c = self.hud.chat
+            vlog("dump card visible=\(self.hud.visible) dismissed=\(self.hud.dismissed) cardHeight=\(Int(self.hud.cardHeight)) hover=\(c.hover) typing=\(c.typing) key=\(self.hud.panel.isKeyWindow) draft=\(c.draft.count) box=\(c.boxShown) scrollY=\(Int(c.scrollY)) scrollMax=\(Int(c.scrollMax)) atBottom=\(c.atBottom) unseen=\(c.unseen) ignoresMouse=\(self.hud.panel.ignoresMouseEvents) offset=\(self.hud.offset)")
         }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.typebox"), object: nil, queue: .main) { [weak self] _ in self?.typeMessage() }
 
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.keydown"), object: nil, queue: .main) { [weak self] _ in self?.keyDown() }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.keyup"), object: nil, queue: .main) { [weak self] _ in self?.keyUp() }
@@ -1933,6 +2194,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             guard let self, self.speak, let t = n.object as? String else { return }      // only if speaking is switched on
             let m = Msg(role: .claude, text: t); self.hud.chat.msgs.append(m); self.say(t, id: m.id)
         }
+    }
+
+    // MARK: typing instead of speaking
+
+    /// The menu's "Type a message…": the card comes up with the keyboard in its typing box.
+    @objc func typeMessage() {
+        guard !listening else { hud.note("The mic is on. Tap \(hotkeyLabel) to send what you said, then type.", hideAfter: 5); return }
+        guard let t = target, t.deliverable else {
+            hud.header("VOICEKEY", .secondary)
+            hud.note(target.map { "\"\($0.name)\" is \($0.state). Pick another session from the menu bar." } ?? "No Claude session is open. Start one with claude, then type to it here.", hideAfter: 7)
+            return
+        }
+        if hud.chat.msgs.isEmpty { loadRecent(t) }
+        if !awaiting { hud.header(t.name.uppercased(), .secondary) }
+        render(); hud.focusBox()
+    }
+    /// What was typed in the card goes exactly where spoken words go, through the same checks.
+    func sendTyped(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !listening, !busyToggle else { return }
+        guard let t = target, t.deliverable else {
+            hud.note(target.map { "\"\($0.name)\" is \($0.state). Pick another session from the menu bar." } ?? "No Claude session is open. Start one with claude, then send this.", hideAfter: 7)
+            return
+        }
+        if let why = typedRefusal(text) { hud.note(why, hideAfter: 7); return }
+        stopSpeaking()
+        hud.wake(); hud.chat.draft = ""
+        talkingToID = t.id; stickyID = t.id
+        vlog("typed: \(said(text))")
+        send(text)
+    }
+    /// The ✕ on the card: out of the way, and quiet.
+    func closeCard() {
+        vlog("card closed")
+        stopSpeaking()
+        hud.dismiss(); render()
+    }
+    /// Copy, paste, undo and select-all in the typing box need an Edit menu to exist, even though a menu-bar app never shows it.
+    func installEditMenu() {
+        let main = NSMenu()
+        // The app menu only shows while the Settings or setup window is open. No ⌘Q on purpose: with the keyboard in the
+        // typing box, a ⌘Q meant for the app underneath would quit VoiceKey instead.
+        let appItem = NSMenuItem(); let appMenu = NSMenu(title: "VoiceKey")
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ","); settings.target = self
+        appMenu.addItem(settings); appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit VoiceKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
+        appItem.submenu = appMenu; main.addItem(appItem)
+        let editItem = NSMenuItem(); let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit; main.addItem(editItem)
+        NSApp.mainMenu = main
     }
 
     // MARK: sessions
@@ -1979,6 +2297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         talkingToID = listening ? s.id : nil; stickyID = s.id
         awaitedID = ""; awaitedMissingSince = nil; sentText = ""
         vlog("picked \(s.name) (\(s.id.prefix(8)))")
+        hud.wake()
         rebuildSessionMenu(); render()
         hud.chat.msgs = []; tail = nil; tailID = ""; awaiting = false; hud.chat.working = false; hud.chat.note = ""
         loadRecent(s)
@@ -1993,6 +2312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         var recent: [Msg] = []
         for l in t.read() { switch l { case .me(let x): recent.append(Msg(role: .me, text: plain(x, limit: 600))); case .claude(let x): recent.append(Msg(role: .claude, text: x)); case .tool: break } }
         hud.chat.msgs = Array(recent.suffix(8))
+        hud.chat.atBottom = true; hud.chat.unseen = 0; hud.chat.jumpRequest += 1
         tail = t; tailID = s.id
     }
 
@@ -2001,7 +2321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     @objc func toggle() {
         guard !busyToggle else { vlog("toggle ignored (still switching)"); return }
         vlog("toggle listening=\(listening)")
-        stopSpeaking()
+        stopSpeaking(); hud.wake()
         if listening { stopListening() } else { startListening() }
     }
 
@@ -2047,6 +2367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             return
         }
         busyToggle = true; talkingToID = t.id; stickyID = t.id
+        hud.dropKeyboard()      // the typing box goes away while the mic is on; what was typed in it is kept
         // The mic can need half a second to wake after sitting idle: show that right away, and turn red when it can really hear you.
         hud.chat.note = ""; hud.header("GETTING READY…", .orange); hud.show(hideAfter: 8)
         let begin: (@escaping (Bool) -> Void) -> Void = { done in
@@ -2359,7 +2680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         if finished || waited > 1800 {
             awaiting = false; hud.chat.working = false; hud.chat.activity = ""; if !listening { talkingToID = nil }
             vlog("reply done after \(String(format: "%.1f", waited)) s (\(lastReply.count) chars)")
-            if !listening { hud.header(t.name.uppercased(), .secondary); hud.show(hideAfter: 14) }
+            if !listening { hud.wake(); hud.header(t.name.uppercased(), .secondary); hud.show(hideAfter: 14) }
             if speak, !lastReply.isEmpty, !listening { say(lastReply, id: lastReplyID) }
         }
     }
@@ -2422,6 +2743,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         toggleItem.title = listening ? "Stop and send  (\(hotkeyLabel))" : "Start listening  (\(hotkeyLabel))"
         speakItem.state = speak ? .on : .off
         pinItem.state = hud.chat.pinned ? .on : .off
+        typeItem.isEnabled = !listening
+        let can = target?.deliverable == true
+        if hud.chat.canType != can { hud.chat.canType = can }
     }
 
     // MARK: hotkey (Option+Z). Carbon hotkeys need no Accessibility permission.
@@ -2494,6 +2818,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             hud.chat.working = false
             hud.chat.msgs.append(Msg(role: .claude, text: "The deploy failed because the **build step ran out of memory**. I raised the limit in `wrangler.toml` and re-ran it.\n\nIt's live now, and the site check passed."))
             hud.header("FIX THE FLAKY DEPLOY", .secondary); hud.show(hideAfter: nil)
+        case "long":      // a thread taller than the card, to scroll
+            hud.wake(); hud.chat.working = false
+            hud.chat.msgs = (1...24).map { i in i % 2 == 1 ? Msg(role: .me, text: "Question number \(i): what does line \(i * 7) do?") : Msg(role: .claude, text: "Answer \(i). " + String(repeating: "This line explains the code in plain words. ", count: 3 + i % 4)) }
+            hud.header("FIX THE FLAKY DEPLOY", .secondary); hud.show(hideAfter: nil)
+        case "more": hud.chat.msgs.append(Msg(role: .claude, text: "One more reply, number \(hud.chat.msgs.count + 1). It arrived while you were reading further up.")); hud.show(hideAfter: nil)
+        case "mine": hud.chat.msgs.append(Msg(role: .me, text: "And one more from me.")); hud.show(hideAfter: nil)
         case "note": hud.note("\"Docs cleanup\" is paused. Type fg in its Terminal tab, or pick another session from the mic menu.", hideAfter: 30)
         default: break
         }
@@ -2521,6 +2851,35 @@ func selfTest() -> Int32 {
     check("real permission screen is asking", tabIsAsking(realAsk))
     check("permission screen that repeats the words is NOT pending", !inputStillPending(realAsk, "Use the Bash tool to run exactly this command: touch /tmp/x/asked.txt"))
     check("lowercase esc to cancel is asking", tabIsAsking("Pick a model\n  sonnet\n  opus\n esc to cancel"))
+    // typed messages
+    check("typed: a plain message goes", typedRefusal("fix the login page") == nil)
+    check("typed: a slash command is refused, and named", typedRefusal("  /clear now")?.contains("/clear") == true)
+    check("typed: a shell line is refused", typedRefusal("!rm -rf ~") != nil)
+    check("typed: only symbols is refused", typedRefusal("  @@ ## ") != nil)
+    check("typed: a slash inside is fine", typedRefusal("what does a/b mean?") == nil)
+    // the typing box: there on hover or while in use, never while the mic is on
+    do {
+        let c = Chat()
+        check("box: hidden by default", !c.boxShown)
+        c.hover = true; check("box: shown on hover", c.boxShown)
+        c.listening = true; check("box: never while listening", !c.boxShown)
+        c.hover = false; c.draft = "half a thought"; check("box: hidden while listening even with a draft", !c.boxShown)
+        c.listening = false; check("box: a draft keeps it there afterwards", c.boxShown)
+        c.draft = ""; c.typing = true; check("box: stays while it has the keyboard", c.boxShown)
+    }
+    // where the card may sit
+    do {
+        let v = NSRect(x: 0, y: 70, width: 1512, height: 879)
+        let homeAt = NSPoint(x: v.maxX - Hud.size.width + 4, y: v.maxY - Hud.size.height - 2)
+        check("card: the corner is a legal place", Hud.clamp(homeAt, in: v) == homeAt)
+        let far = Hud.clamp(NSPoint(x: -5000, y: -5000), in: v, card: 500)
+        check("card: dragged off the bottom left comes back on", far.x >= v.minX - 14 && far.y + Hud.size.height >= v.minY + 500, "\(far)")
+        let up = Hud.clamp(NSPoint(x: 9000, y: 9000), in: v)
+        check("card: dragged off the top right comes back on", up.x + Hud.size.width <= v.maxX + 14 && up.y + Hud.size.height <= v.maxY, "\(up)")
+        let tiny = NSRect(x: 0, y: 0, width: 800, height: 240)
+        check("card: a screen shorter than the card still gets a sane place", Hud.clamp(NSPoint(x: 100, y: -900), in: tiny, card: 600).y + Hud.size.height <= tiny.maxY)
+        check("scroll: room is never negative", ScrollSpot(y: 0, content: 100, box: 300).room == 0 && ScrollSpot(y: 0, content: 900, box: 300).room == 600)
+    }
     // probe matches the transcript's escaping
     check("probe escapes quotes", probe(#"say "hi" to C:\temp"#) == #"say \"hi\" to C:\\temp"#)
     let jsonLine = String(data: try! JSONSerialization.data(withJSONObject: ["content": #""Quoted" start, then more words"#]), encoding: .utf8)!
@@ -2648,6 +3007,13 @@ func selfTest() -> Int32 {
     check("asking: numbered choice only", tabIsAsking("Pick one\n❯ 2. Option B\n  3. Option C"))
     check("asking: normal prompt is fine", !tabIsAsking("● Done. It is live.\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"))
     check("asking: old question scrolled away", !tabIsAsking("Esc to cancel\n" + String(repeating: "line\n", count: 30) + "❯ "))
+    // a question answered a moment ago is still in the scrollback, right above a fresh session's prompt box
+    let staleAsk = " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\nClaude Code didn't start because this folder isn't trusted.\n$ claude\n Claude Code v2.1\n────────\n❯ Try \"how does <filepath> work?\"\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+    check("asking: old question above the prompt box is history", !tabIsAsking(staleAsk))
+    check("asking: printed (y/n) above the prompt box is history", !tabIsAsking("● The script asks: Overwrite? (y/n)\n\n────────\n❯ \n────────\n  ? for shortcuts"))
+    check("asking: a question below an old prompt box still counts", tabIsAsking("────────\n❯ run it\n────────\n● Running…\n Bash command\n   rm -rf build\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel"))
+    check("asking: a choice list drawn between dividers still counts", tabIsAsking("────────\n ❯ 1. Yes\n   2. No\n────────\n Esc to cancel"))
+    check("asking: words typed into the box are not hidden by it", inputStillPending("● Done.\n────────\n❯ deploy it now please\n────────\n  ? for shortcuts", "deploy it now please"))
     // the words still in the prompt after a paste-like burst
     check("pending: text left in the box", inputStillPending("⏺ ok\n────\n❯ Hello What are you talking about? Hello.\n────\n  ⏵⏵ auto mode on", "Hello What are you talking about? Hello. more"))
     check("pending: submitted echo is not pending", !inputStillPending("❯ Hello What are you talking about?\n⏺ Hi there\n────\n❯ \n────\n  ⏵⏵ auto mode on", "Hello What are you talking about?"))
