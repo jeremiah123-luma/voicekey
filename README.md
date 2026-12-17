@@ -28,11 +28,12 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 
 ## What it does
 
-- **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, talk, and let go. <kbd>Esc</kbd> cancels.
+- **⌥ Z from anywhere.** Tap to start, tap again to send. Or hold, talk, and let go. <kbd>Esc</kbd> cancels. Change the shortcut in Settings.
+- **Works where you run Claude.** Terminal, iTerm2, Ghostty (1.3 or later), VS Code and Cursor.
 - **Pick which session hears you.** The menu-bar icon lists every Claude Code session you have open, by name. Your words go to the one you pick, or to the one you used last.
 - **Replies as messages.** A small glass thread in the top-right corner shows what you said and Claude's answer, with a "thinking" pill naming the tool Claude is using. Hover it to scroll back.
 - **Optional voice.** Turn on *Speak replies out loud* and replies are read in your Mac's voice, with the words lighting up as they're spoken. Off by default, every launch. <kbd>⌥ Z</kbd> or <kbd>Esc</kbd> stops it.
-- **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident), won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.
+- **Safe typing.** VoiceKey won't type into a tab where Claude is asking you a question (so your words can't pick an answer by accident). In Ghostty, VS Code and Cursor it can't see the screen, so it waits while Claude is in the middle of a step. It won't type into a paused session, and strips a leading `!` or `/` so speech can't run a shell or slash command.
 - **Private.** Speech recognition is Apple's on-device model. Audio never leaves your Mac, and the log keeps timings only, never your words.
 
 ## Install
@@ -41,7 +42,9 @@ Claude Code lives in a terminal. When you're reading docs, looking at a design, 
 2. Drag **VoiceKey.app** into **Applications**.
 3. Open it. This build isn't notarized by Apple yet, so the first time macOS will refuse. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**. (Or run `xattr -dr com.apple.quarantine /Applications/VoiceKey.app` once.)
 4. The setup window walks you through three permissions: the microphone, Apple's speech model, and typing into Terminal.
-5. Start Claude Code in Terminal (`claude`), press <kbd>⌥ Z</kbd>, and talk.
+5. Start Claude Code (`claude`), press <kbd>⌥ Z</kbd>, and talk.
+
+Using VS Code or Cursor? Open **Settings → Terminals** and click **Install** next to it. That adds the small VoiceKey Bridge extension, which is how VoiceKey types into the editor's terminal. iTerm2 and Ghostty need nothing extra: macOS asks once if VoiceKey may control them.
 
 Turn on **Open at Login** in the menu if you want it there every time.
 
@@ -49,18 +52,19 @@ Turn on **Open at Login** in the menu if you want it there every time.
 
 - macOS 26 (Tahoe) or later. VoiceKey uses Apple's new on-device `SpeechAnalyzer` and Liquid Glass.
 - Claude Code, a recent version (VoiceKey reads its session list in `~/.claude/sessions`).
-- Claude running in **Apple's Terminal app**. iTerm2, Ghostty, Warp and editor terminals aren't supported yet. VoiceKey tells you when a session runs somewhere else and puts your words on the clipboard.
+- Claude running in Terminal, iTerm2, Ghostty 1.3+, VS Code or Cursor (with the bridge). Other apps, like Warp, aren't supported yet. VoiceKey tells you when a session runs somewhere else and puts your words on the clipboard.
 
 ## Settings
 
-Most things are in the menu-bar menu: which session hears you, start listening, keep the conversation open, speak replies, microphone, setup, open at login.
+The menu-bar menu has which session hears you, start listening, keep the conversation open, speak replies, microphone, and open at login.
+
+**Settings…** (<kbd>⌘ ,</kbd> in the menu) has the shortcut (click it and press a new one), hold to talk, sending automatically after a pause, which terminals are ready, the rounded font, and word logging.
 
 A few extras live in `defaults`:
 
 | What | Command |
 |---|---|
-| Send automatically 3 s after you stop talking | `defaults write com.jeremiahsleman.voicekey autosend -bool true` |
-| Font of the thread (`rounded`, or any installed family) | `defaults write com.jeremiahsleman.voicekey font rounded` |
+| Font of the thread (any installed family) | `defaults write com.jeremiahsleman.voicekey font "Instrument Sans"` |
 | Frosted card instead of Liquid Glass | `defaults write com.jeremiahsleman.voicekey surface frosted` |
 | Claude Code folder, if you moved it (`CLAUDE_CONFIG_DIR`) | `defaults write com.jeremiahsleman.voicekey claudeDir ~/path` |
 | Keep spoken words in the log (for bug reports) | `defaults write com.jeremiahsleman.voicekey logWords -bool true` |
@@ -83,7 +87,11 @@ Add a `SessionStart` hook to `~/.claude/settings.json`:
 
 - Claude Code keeps a small registry of running sessions in `~/.claude/sessions/<pid>.json`. VoiceKey reads it every 1.5 s and checks each process with `ps` to know which sessions are alive, which Terminal tab (tty) they're in, and whether Claude is in the foreground.
 - Your voice goes through `AVAudioEngine` into Apple's `SpeechAnalyzer` + `SpeechTranscriber`, on device.
-- Sending uses AppleScript to type into the Terminal tab whose tty matches the session. Claude Code reads a fast burst of typing as a paste, so VoiceKey checks the prompt a moment later and presses Return again if your words are still sitting there.
+- VoiceKey walks up from the Claude process to find the app that owns its terminal.
+  - **Terminal and iTerm2:** AppleScript types into the tab whose tty matches the session. Claude Code reads a fast burst of typing as a paste, so VoiceKey presses Return on its own a moment later, checks the prompt, and presses it again if your words are still sitting there.
+  - **Ghostty:** AppleScript finds the terminal by its folder (and title, if several share one), then sends the text and an Enter key.
+  - **VS Code and Cursor:** the [VoiceKey Bridge](tools/vscode-bridge) extension listens on a socket only your user can open and types into the terminal whose shell started the session.
+  - Where the screen can't be read, VoiceKey checks the transcript: it won't send while a tool call has no result yet, and it confirms your words arrived.
 - Replies are read from the session's transcript (`~/.claude/projects/…/<session>.jsonl`) as it grows.
 - It's one Swift file (`main.swift`), AppKit + SwiftUI, no dependencies.
 
@@ -99,9 +107,9 @@ cd voicekey
 
 ## Known limits
 
-- Apple Terminal only, for now.
+- Warp and other terminals aren't supported yet.
+- In Ghostty, two tabs in the same folder with the same title can't be told apart; VoiceKey says so and copies your words.
 - English and the other languages Apple's on-device recognizer supports; it follows your Mac's language.
-- The hotkey is fixed at <kbd>⌥ Z</kbd>.
 - If Claude Code is in vim mode and the prompt is in NORMAL mode, typed words are treated as vim keys.
 
 ## License

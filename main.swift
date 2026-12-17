@@ -20,9 +20,12 @@ let stamp: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MM-dd HH:m
 let logLock = NSLock()
 /// The log never holds what you said or what Claude answered, only lengths and timings, unless you ask for it with
 ///   defaults write com.jeremiahsleman.voicekey logWords -bool true
-let logWords = UserDefaults.standard.bool(forKey: "logWords")
+var logWords: Bool { UserDefaults.standard.bool(forKey: "logWords") }
 /// The language to listen in: the Mac's own when the on-device recognizer supports it, else US English.
 var speechLocale = Locale(identifier: "en-US")
+/// The hotkey as shown to people, like "⌥Z". Set in Settings.
+var hotkeyLabel: String { UserDefaults.standard.string(forKey: "hotKeyLabel") ?? "⌥Z" }
+
 func said(_ t: String) -> String { logWords ? t : "(\(t.count) characters)" }
 /// One line to ~/Library/Logs/VoiceKey.log (kept under 1 MB).
 func vlog(_ text: String) {
@@ -43,15 +46,75 @@ let claudeDir: URL = {
     return home.appendingPathComponent(".claude")
 }()
 
+/// The app a Claude session runs in. VoiceKey can type into the first five.
+enum Host: Equatable {
+    case terminal, iterm, ghostty, vscode, cursor, other(String)
+    var supported: Bool { if case .other = self { return false }; return true }
+    var name: String {
+        switch self {
+        case .terminal: return "Terminal"
+        case .iterm: return "iTerm2"
+        case .ghostty: return "Ghostty"
+        case .vscode: return "VS Code"
+        case .cursor: return "Cursor"
+        case .other(let n): return n.isEmpty ? "another app" : n
+        }
+    }
+    /// From the path of a process that owns the session's terminal, if it is a terminal app.
+    static func from(_ comm: String) -> Host? {
+        let c = comm.lowercased()
+        if c.contains("/terminal.app/") { return .terminal }
+        if c.contains("/iterm.app/") || c.contains("/iterm2.app/") { return .iterm }
+        if c.contains("/ghostty.app/") { return .ghostty }
+        if c.contains("/cursor.app/") { return .cursor }
+        if c.contains("/visual studio code") || c.contains("/code - insiders.app/") || c.contains("/vscodium.app/") || c.contains("/windsurf.app/") { return .vscode }
+        if let r = comm.range(of: ".app/") {
+            let app = (String(comm[..<r.lowerBound]) as NSString).lastPathComponent
+            return .other(app)
+        }
+        return nil
+    }
+}
+
 struct CSession: Equatable {
     let pid: Int32, id: String, name: String, cwd: String, status: String
     let tty: String          // "/dev/ttys002", or "" when it has no terminal
     let foreground: Bool     // Claude is the program reading the keyboard in that tab
     let stopped: Bool        // paused with Ctrl+Z
     let updated: Double
-    var deliverable: Bool { !tty.isEmpty && foreground && !stopped }
+    var host: Host = .terminal
+    var shellPid: Int32 = 0  // the process that started Claude (its shell), used to find the VS Code terminal
+    var deliverable: Bool { !tty.isEmpty && foreground && !stopped && host.supported }
     var folder: String { cwd == home.path ? "" : (cwd as NSString).lastPathComponent }
-    var state: String { stopped ? "paused (type fg in its tab)" : (!deliverable ? "not in a Terminal tab" : (status == "busy" ? "working" : "idle")) }
+    var state: String {
+        if stopped { return "paused (type fg in its tab)" }
+        if !host.supported { return "in \(host.name), which VoiceKey can't type into" }
+        if tty.isEmpty || !foreground { return "not reading the keyboard" }
+        let where_ = host == .terminal ? "" : "  ·  \(host.name)"
+        return (status == "busy" ? "working" : "idle") + where_
+    }
+}
+
+typealias PTree = [Int32: (ppid: Int32, comm: String)]
+/// Every process's parent and program path, from one ps call.
+func processTree() -> PTree {
+    var t: PTree = [:]
+    for line in run("/bin/ps", ["-axo", "pid=,ppid=,comm="]).split(separator: "\n") {
+        let f = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard f.count == 3, let pid = Int32(f[0]), let pp = Int32(f[1]) else { continue }
+        t[pid] = (pp, String(f[2]))
+    }
+    return t
+}
+/// Walk up from Claude to the app that owns its terminal.
+func hostOf(_ pid: Int32, _ tree: PTree) -> Host {
+    var p = tree[pid]?.ppid ?? 0
+    for _ in 0..<40 {
+        guard p > 1, let n = tree[p] else { break }
+        if let h = Host.from(n.comm) { return h }
+        p = n.ppid
+    }
+    return .other("")
 }
 
 func run(_ path: String, _ args: [String]) -> String {
@@ -78,7 +141,7 @@ func processStates(_ pids: [Int32]) -> [Int32: PState] {
 
 func isClaude(_ comm: String) -> Bool { let c = comm.lowercased(); return c.contains("claude") || c.hasSuffix("node") }
 
-func parseSession(_ data: Data, states: [Int32: PState]) -> CSession? {
+func parseSession(_ data: Data, states: [Int32: PState], tree: PTree = [:]) -> CSession? {
     guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pidN = j["pid"] as? Int, let id = j["sessionId"] as? String else { return nil }
     let pid = Int32(pidN)
     // the pid must be alive AND still be Claude: a pid can be handed to another program after Claude exits
@@ -87,7 +150,8 @@ func parseSession(_ data: Data, states: [Int32: PState]) -> CSession? {
     if name.isEmpty || (j["nameSource"] as? String) == "derived" { name = "New session" }
     let tty = st.tty.hasPrefix("tty") ? "/dev/" + st.tty : ""
     return CSession(pid: pid, id: id, name: name, cwd: (j["cwd"] as? String) ?? "", status: (j["status"] as? String) ?? "idle",
-                    tty: tty, foreground: st.stat.contains("+"), stopped: st.stat.contains("T"), updated: (j["updatedAt"] as? Double) ?? 0)
+                    tty: tty, foreground: st.stat.contains("+"), stopped: st.stat.contains("T"), updated: (j["updatedAt"] as? Double) ?? 0,
+                    host: tree.isEmpty ? .terminal : hostOf(pid, tree), shellPid: tree[pid]?.ppid ?? 0)
 }
 
 func scanSessions() -> [CSession] {
@@ -95,7 +159,8 @@ func scanSessions() -> [CSession] {
     let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".json") }
     let datas = files.compactMap { try? Data(contentsOf: dir.appendingPathComponent($0)) }
     let states = processStates(files.compactMap { Int32($0.dropLast(5)) })
-    return datas.compactMap { parseSession($0, states: states) }.sorted { ($0.deliverable ? 1 : 0, $0.updated) > ($1.deliverable ? 1 : 0, $1.updated) }
+    let tree = processTree()
+    return datas.compactMap { parseSession($0, states: states, tree: tree) }.sorted { ($0.deliverable ? 1 : 0, $0.updated) > ($1.deliverable ? 1 : 0, $1.updated) }
 }
 
 // MARK: - sending words to a session
@@ -112,7 +177,7 @@ func sanitize(_ raw: String) -> String {
 
 func appleScriptString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
 
-enum Delivery: Equatable { case sent, paused, asking, noTab, notAllowed, gone, failed(String) }
+enum Delivery: Equatable { case sent, paused, asking, midStep, noTab, notAllowed, noBridge, ambiguous, gone, failed(String) }
 
 /// True when the bottom of a Claude tab shows a question with choices (a permission prompt, a picker).
 /// Typing there would not be a message: Return would pick whatever choice is highlighted.
@@ -128,8 +193,15 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
     guard let st = processStates([s.pid])[s.pid], isClaude(st.comm) else { return .gone }
     guard st.stat.contains("+"), !st.stat.contains("T") else { return .paused }
     guard st.tty.hasPrefix("tty"), "/dev/" + st.tty == s.tty else { return .noTab }
+    switch s.host {
+    case .terminal: break
+    case .iterm: return deliverITerm(text, to: s)
+    case .ghostty: return deliverGhostty(text, to: s)
+    case .vscode, .cursor: return deliverBridge(text, to: s)
+    case .other: return .noTab
+    }
     // not allowed yet (or macOS is still showing its question): say so now instead of waiting behind the dialog
-    let perm = terminalPermission(ask: false)
+    let perm = automationPermission("com.apple.Terminal", ask: false)
     if perm == -1743 || perm == -1744 { return .notAllowed }
     // look at the bottom of the tab first. A slow or failed read never blocks sending (it is logged); a visible question does.
     let readSrc = """
@@ -253,10 +325,229 @@ func deliverAsync(_ text: String, to s: CSession, done: @escaping (Delivery, Int
     }
 }
 
+// MARK: - other terminals
+
+/// Runs AppleScript; returns its text result, or the error number.
+func runAppleScript(_ src: String) -> (String?, Int) {
+    var e: NSDictionary?
+    let r = NSAppleScript(source: src)?.executeAndReturnError(&e)
+    if let e { return (nil, e[NSAppleScript.errorNumber] as? Int ?? -1) }
+    return (r?.stringValue, 0)
+}
+func scriptFailure(_ code: Int, _ app: String) -> Delivery {
+    vlog("\(app) script error \(code)")
+    if code == -1743 || code == -1744 { return .notAllowed }
+    if code == -1712 { return .failed("\(app) did not answer (is the screen locked?).") }
+    if code == -600 || code == -1728 { return .noTab }
+    return .failed("\(app) answered with error \(code).")
+}
+
+/// iTerm2 sessions have a tty and their screen can be read, so iTerm2 works like Terminal.
+func itermScript(_ tty: String, _ body: String) -> String {
+    """
+    with timeout of 5 seconds
+      tell application id "com.googlecode.iterm2"
+        repeat with w in windows
+          repeat with t in tabs of w
+            repeat with s in sessions of t
+              if tty of s is \(appleScriptString(tty)) then
+                tell s
+                  \(body)
+                end tell
+                return "ok"
+              end if
+            end repeat
+          end repeat
+        end repeat
+        return "notab"
+      end tell
+    end timeout
+    """
+}
+func itermTail(_ tty: String) -> String? {
+    let (r, code) = runAppleScript(itermScript(tty, "return contents"))
+    guard code == 0, let r, r != "notab" else { return nil }
+    return r.split(separator: "\n", omittingEmptySubsequences: false).suffix(30).joined(separator: "\n")
+}
+func deliverITerm(_ text: String, to s: CSession) -> Delivery {
+    var perm = automationPermission("com.googlecode.iterm2", ask: false)
+    if perm == -1744 { perm = automationPermission("com.googlecode.iterm2", ask: true) }      // first time: macOS asks
+    if perm == -1743 { return .notAllowed }
+    if let tail = itermTail(s.tty), tabIsAsking(tail) { return .asking }
+    let (r, code) = runAppleScript(itermScript(s.tty, "write text \(appleScriptString(text)) newline no"))
+    if code != 0 { return scriptFailure(code, "iTerm2") }
+    guard r == "ok" else { return .noTab }
+    // Return on its own, a moment later, so Claude Code does not take it as part of a paste
+    Thread.sleep(forTimeInterval: 0.3)
+    _ = runAppleScript(itermScript(s.tty, "write text \"\""))
+    for attempt in 1...2 {
+        Thread.sleep(forTimeInterval: 0.5)
+        guard let shown = itermTail(s.tty), inputStillPending(shown, text) else { break }
+        vlog("iTerm2: words still in the prompt (attempt \(attempt)), pressing Return")
+        _ = runAppleScript(itermScript(s.tty, "write text \"\""))
+    }
+    return .sent
+}
+
+/// Ghostty (1.3 and later) can be sent text and keys, but it does not say which tty a terminal has or what it shows.
+/// The terminal is found by its folder (and its title when several share a folder).
+func deliverGhostty(_ text: String, to s: CSession) -> Delivery {
+    var perm = automationPermission("com.mitchellh.ghostty", ask: false)
+    if perm == -1744 { perm = automationPermission("com.mitchellh.ghostty", ask: true) }      // first time: macOS asks
+    if perm == -1743 { return .notAllowed }
+    if transcriptMidStep(s.id) { return .midStep }
+    let list = """
+    with timeout of 5 seconds
+      tell application id "com.mitchellh.ghostty"
+        set out to ""
+        repeat with t in terminals
+          set out to out & (id of t as text) & tab & (working directory of t as text) & tab & (name of t as text) & linefeed
+        end repeat
+        return out
+      end tell
+    end timeout
+    """
+    let (r, code) = runAppleScript(list)
+    if code != 0 { return scriptFailure(code, "Ghostty") }
+    let rows = (r ?? "").split(separator: "\n").map { $0.components(separatedBy: "\t") }.filter { $0.count >= 3 }
+    guard let tid = pickGhosttyTerminal(rows, cwd: s.cwd, name: s.name) else {
+        let want = (s.cwd as NSString).standardizingPath
+        return rows.contains { ($0[1] as NSString).standardizingPath == want } ? .ambiguous : .noTab
+    }
+    let ref = Int(tid) != nil ? "(first terminal whose id is \(tid))" : "(first terminal whose id is \(appleScriptString(tid)))"
+    func tell(_ cmd: String) -> Int { runAppleScript("with timeout of 5 seconds\ntell application id \"com.mitchellh.ghostty\" to \(cmd) to \(ref)\nend timeout").1 }
+    let c = tell("input text \(appleScriptString(text))")
+    if c != 0 { return scriptFailure(c, "Ghostty") }
+    Thread.sleep(forTimeInterval: 0.25)
+    _ = tell("send key \"enter\"")
+    confirmSent(s, text) { _ = tell("send key \"enter\"") }
+    return .sent
+}
+/// The one terminal row (id, folder, title) that holds this session, or nil when none or several do.
+func pickGhosttyTerminal(_ rows: [[String]], cwd: String, name: String) -> String? {
+    let want = (cwd as NSString).standardizingPath
+    var hits = rows.filter { $0.count >= 3 && ($0[1] as NSString).standardizingPath == want }
+    if hits.count > 1 { let named = hits.filter { !name.isEmpty && $0[2].localizedCaseInsensitiveContains(name) }; if named.count == 1 { hits = named } }
+    return hits.count == 1 ? hits[0][0] : nil
+}
+
+/// VS Code and Cursor: a small extension (VoiceKey Bridge) listens on a socket in VoiceKey's folder and types into
+/// the terminal whose shell started this Claude session.
+let bridgeDir = home.appendingPathComponent("Library/Application Support/VoiceKey/bridge")
+func bridgeCall(_ sock: String, _ req: [String: Any], timeout: Int = 2) -> [String: Any]? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var tv = timeval(tv_sec: timeout, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+    let path = Array(sock.utf8)
+    guard path.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in for (i, b) in path.enumerated() { raw[i] = b }; raw[path.count] = 0 }
+    let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+    guard ok == 0 else {
+        if errno == ECONNREFUSED || errno == ENOENT { try? FileManager.default.removeItem(atPath: sock) }   // a window that closed
+        return nil
+    }
+    guard var data = try? JSONSerialization.data(withJSONObject: req) else { return nil }
+    data.append(10)
+    let wrote = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) }
+    guard wrote == data.count else { return nil }
+    var buf = [UInt8](repeating: 0, count: 4096), got = Data()
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        got.append(contentsOf: buf[0..<n])
+        if got.contains(10) { break }
+    }
+    return try? JSONSerialization.jsonObject(with: got) as? [String: Any]
+}
+func bridgeSockets() -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: bridgeDir.path)) ?? []).filter { $0.hasSuffix(".sock") }.map { bridgeDir.appendingPathComponent($0).path }
+}
+func deliverBridge(_ text: String, to s: CSession) -> Delivery {
+    let pids = [s.shellPid, s.pid].filter { $0 > 0 }.map { Int($0) }
+    var mine: String?
+    for sk in bridgeSockets() where bridgeCall(sk, ["op": "find", "pids": pids])?["ok"] as? Bool == true { mine = sk; break }
+    guard let sk = mine else { return .noBridge }
+    if transcriptMidStep(s.id) { return .midStep }
+    guard bridgeCall(sk, ["op": "type", "pids": pids, "text": text])?["ok"] as? Bool == true else { return .failed("\(s.host.name) did not answer.") }
+    Thread.sleep(forTimeInterval: 0.3)
+    _ = bridgeCall(sk, ["op": "enter", "pids": pids])
+    confirmSent(s, text) { _ = bridgeCall(sk, ["op": "enter", "pids": pids]) }
+    return .sent
+}
+
+/// The last part of a session's transcript.
+func transcriptTail(_ id: String, bytes: UInt64 = 200_000) -> String? {
+    guard let url = transcriptURL(id), let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? fh.close() }
+    let size = (try? fh.seekToEnd()) ?? 0
+    try? fh.seek(toOffset: size > bytes ? size - bytes : 0)
+    return String(data: fh.readDataToEndOfFile(), encoding: .utf8)
+}
+/// True when Claude started a tool and has no result for it yet: it is running a step, or asking you whether it may.
+/// In a terminal VoiceKey can't see, that is when Return could answer a question, so nothing is typed.
+func transcriptMidStep(_ id: String) -> Bool {
+    guard let txt = transcriptTail(id, bytes: 2_000_000) else { return false }
+    return openToolUses(txt)
+}
+/// Matched as text, not line by line: one transcript line can be megabytes (a screenshot), and the tail may start inside it.
+func openToolUses(_ txt: String) -> Bool {
+    func ids(_ pattern: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = txt as NSString
+        return re.matches(in: txt, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+    }
+    let used = ids(#""type"\s*:\s*"tool_use"\s*,\s*"id"\s*:\s*"([^"]+)""#)
+    let answered = Set(ids(#""tool_use_id"\s*:\s*"([^"]+)""#))
+    return used.contains { !answered.contains($0) }
+}
+/// The start of the words, as far as it is plain letters, digits and spaces: what to look for in the transcript.
+func probe(_ text: String) -> String {
+    var out = ""
+    for ch in text { if ch.isLetter || ch.isNumber || ch == " " { out.append(ch) } else { break }; if out.count >= 30 { break } }
+    return out.count >= 6 ? out : String(text.prefix(12))
+}
+func sessionBusy(_ pid: Int32) -> Bool {
+    guard let d = try? Data(contentsOf: claudeDir.appendingPathComponent("sessions/\(pid).json")),
+          let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return false }
+    return j["status"] as? String == "busy"
+}
+/// Where the screen can't be read: wait for the words to show up in the transcript; if they don't and Claude is idle, press Return again.
+func confirmSent(_ s: CSession, _ text: String, pressAgain: () -> Void) {
+    let p = probe(text)
+    for attempt in 1...2 {
+        Thread.sleep(forTimeInterval: 1.0)
+        if transcriptTail(s.id, bytes: 64_000)?.contains(p) == true || sessionBusy(s.pid) { return }
+        vlog("\(s.host.name): words not in the transcript yet (attempt \(attempt)), pressing Return")
+        pressAgain()
+    }
+}
+
+/// Install the VoiceKey Bridge extension into VS Code or Cursor with their own command-line tool.
+func installBridge(_ host: Host) -> String {
+    let ids = host == .cursor ? ["com.todesktop.230313mzl4w4u92"] : ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.exafunction.windsurf"]
+    guard let vsix = Bundle.main.url(forResource: "voicekey-bridge", withExtension: "vsix") else { return "The bridge isn't inside this copy of VoiceKey." }
+    for id in ids {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { continue }
+        let bin = app.appendingPathComponent("Contents/Resources/app/bin")
+        let cli = ((try? FileManager.default.contentsOfDirectory(atPath: bin.path)) ?? []).first { !$0.contains(".") && $0 != "node" }
+        guard let cli else { continue }
+        let out = run(bin.appendingPathComponent(cli).path, ["--install-extension", vsix.path, "--force"])
+        vlog("bridge install into \(app.lastPathComponent): \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+        return out.lowercased().contains("success") || out.lowercased().contains("installed") ? "Installed in \(app.deletingPathExtension().lastPathComponent)." : "Couldn't install: \(out.prefix(120))"
+    }
+    return "\(host.name) wasn't found in Applications."
+}
+func appInstalled(_ bundle: String) -> Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) != nil }
+
 /// Ask macOS, once, to let VoiceKey type into Terminal, so the question appears at launch and not in the middle of a sentence.
 /// Returns noErr when allowed, -1743 when refused, -600 when Terminal is not running (nothing to ask yet).
-func terminalPermission(ask: Bool) -> OSStatus {
-    guard let d = NSAppleEventDescriptor(bundleIdentifier: "com.apple.Terminal").aeDesc else { return -1 }
+func terminalPermission(ask: Bool) -> OSStatus { automationPermission("com.apple.Terminal", ask: ask) }
+func automationPermission(_ bundle: String, ask: Bool) -> OSStatus {
+    guard let d = NSAppleEventDescriptor(bundleIdentifier: bundle).aeDesc else { return -1 }
     return AEDeterminePermissionToAutomateTarget(d, typeWildCard, typeWildCard, ask)
 }
 
@@ -1020,14 +1311,14 @@ struct SetupView: View {
             }
             Divider().opacity(0.5)
             HStack(spacing: 10) {
-                Text("⌥ Z").font(.system(size: 13, weight: .semibold, design: .rounded)).padding(.horizontal, 9).padding(.vertical, 5)
+                Text(hotkeyLabel).font(.system(size: 13, weight: .semibold, design: .rounded)).padding(.horizontal, 9).padding(.vertical, 5)
                     .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 Text("Tap to start, tap again to send. Or hold, talk, let go. Esc cancels.").font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
                 Circle().fill(setup.claudeOpen > 0 ? Color.green : Color.orange).frame(width: 7, height: 7)
-                Text(!FileManager.default.fileExists(atPath: claudeDir.appendingPathComponent("sessions").path) ? "Claude Code's session list wasn't found in \(claudeDir.path). Update Claude Code, then start a session." : setup.claudeOpen > 0 ? "\(setup.claudeOpen) Claude session\(setup.claudeOpen == 1 ? "" : "s") open in Terminal. Pick one from the mic menu in the menu bar."
-                                          : "No Claude session is open in Terminal yet. Start one with claude, then press ⌥ Z.")
+                Text(!FileManager.default.fileExists(atPath: claudeDir.appendingPathComponent("sessions").path) ? "Claude Code's session list wasn't found in \(claudeDir.path). Update Claude Code, then start a session." : setup.claudeOpen > 0 ? "\(setup.claudeOpen) Claude session\(setup.claudeOpen == 1 ? "" : "s") open. Pick one from the VoiceKey menu in the menu bar."
+                                          : "No Claude session is open yet. Start one with claude, then press \(hotkeyLabel).")
                     .font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -1045,6 +1336,234 @@ struct SetupView: View {
 
 /// A borderless window can only take clicks if it is allowed to become the key window.
 final class SetupWindow: NSWindow { override var canBecomeKey: Bool { true } }
+
+// MARK: - settings
+
+struct TermRow: Identifiable, Equatable {
+    var id: String { name }
+    let name: String, state: String, good: Bool
+    var action: String? = nil
+}
+
+/// What the Settings window shows and changes. Every switch is saved the moment it changes.
+final class Prefs: ObservableObject {
+    let d = UserDefaults.standard
+    @Published var hotkey = hotkeyLabel
+    @Published var recording = false
+    @Published var hotkeyNote = ""
+    @Published var hold: Bool { didSet { d.set(hold, forKey: "holdToTalk") } }
+    @Published var autosend: Bool { didSet { d.set(autosend, forKey: "autosend") } }
+    @Published var delay: Double { didSet { d.set(delay, forKey: "autosendDelay") } }
+    @Published var rounded: Bool { didSet { threadFont = rounded ? "rounded" : ""; d.set(threadFont, forKey: "font") } }
+    @Published var keepWords: Bool { didSet { d.set(keepWords, forKey: "logWords") } }
+    @Published var terminals: [TermRow] = []
+    @Published var busy = ""
+    var setHotKey: (Int, Int, String) -> Bool = { _, _, _ in false }
+    var pause: (Bool) -> Void = { _ in }
+    var monitor: Any?
+
+    init() {
+        hold = d.object(forKey: "holdToTalk") as? Bool ?? true
+        autosend = d.bool(forKey: "autosend")
+        delay = d.object(forKey: "autosendDelay") as? Double ?? 3
+        rounded = (d.string(forKey: "font") ?? "") == "rounded"
+        keepWords = d.bool(forKey: "logWords")
+    }
+
+    func refresh() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            func perm(_ b: String) -> (String, Bool, String?) {
+                switch automationPermission(b, ask: false) {
+                case noErr: return ("Allowed", true, nil)
+                case -1743: return ("Turned off in System Settings", false, "Open Settings")
+                default: return ("macOS asks the first time you talk to it", true, nil)
+                }
+            }
+            var rows: [TermRow] = []
+            let t = perm("com.apple.Terminal"); rows.append(TermRow(name: "Terminal", state: t.0, good: t.1, action: t.2))
+            if appInstalled("com.googlecode.iterm2") { let p = perm("com.googlecode.iterm2"); rows.append(TermRow(name: "iTerm2", state: p.0, good: p.1, action: p.2)) }
+            else { rows.append(TermRow(name: "iTerm2", state: "Not installed", good: false)) }
+            if let g = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") {
+                let v = (Bundle(url: g)?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
+                if v.compare("1.3", options: .numeric) == .orderedAscending { rows.append(TermRow(name: "Ghostty", state: "Needs Ghostty 1.3 or later (you have \(v))", good: false)) }
+                else { let p = perm("com.mitchellh.ghostty"); rows.append(TermRow(name: "Ghostty", state: p.0 == "Allowed" ? "Allowed. Tabs are matched by folder." : p.0, good: p.1, action: p.2)) }
+            } else { rows.append(TermRow(name: "Ghostty", state: "Not installed", good: false)) }
+            for (name, host, ext) in [("VS Code", Host.vscode, ".vscode"), ("Cursor", Host.cursor, ".cursor")] {
+                let ids = host == .cursor ? ["com.todesktop.230313mzl4w4u92"] : ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.exafunction.windsurf"]
+                guard ids.contains(where: appInstalled) else { rows.append(TermRow(name: name, state: "Not installed", good: false)); continue }
+                let dir = home.appendingPathComponent("\(ext)/extensions")
+                let has = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0.hasPrefix("jeremiahsleman.voicekey-bridge") }
+                rows.append(has ? TermRow(name: name, state: "Bridge installed", good: true, action: "Reinstall")
+                                : TermRow(name: name, state: "Needs the VoiceKey Bridge extension", good: false, action: "Install"))
+            }
+            DispatchQueue.main.async { self?.terminals = rows }
+        }
+    }
+
+    func act(_ row: TermRow) {
+        switch row.name {
+        case "VS Code", "Cursor":
+            busy = row.name
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let msg = installBridge(row.name == "Cursor" ? .cursor : .vscode)
+                DispatchQueue.main.async { self?.busy = ""; self?.hotkeyNote = ""; self?.refresh(); self?.terminalNote = msg }
+            }
+        default:
+            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") { NSWorkspace.shared.open(u) }
+        }
+    }
+    @Published var terminalNote = ""
+
+    func record() {
+        guard !recording else { stopRecording(); return }
+        recording = true; hotkeyNote = "Press the new shortcut. Esc cancels."
+        pause(true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            if e.keyCode == UInt16(kVK_Escape) { self.stopRecording(); self.hotkeyNote = ""; return nil }
+            let f = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let fkey = (e.specialKey.map { [.f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19].contains($0) } ?? false)
+            guard fkey || !f.intersection([.command, .option, .control]).isEmpty else { self.hotkeyNote = "Use ⌘, ⌥ or ⌃ with a key (or an F key), so it doesn't get in the way of typing."; return nil }
+            var mods = 0, label = ""
+            if f.contains(.control) { mods |= controlKey; label += "⌃" }
+            if f.contains(.option) { mods |= optionKey; label += "⌥" }
+            if f.contains(.shift) { mods |= shiftKey; label += "⇧" }
+            if f.contains(.command) { mods |= cmdKey; label += "⌘" }
+            label += keyName(e)
+            self.stopRecording()
+            if self.setHotKey(Int(e.keyCode), mods, label) { self.hotkey = label; self.hotkeyNote = "Saved." }
+            else { self.hotkeyNote = "\(label) is already used by another app. Try a different one." }
+            return nil
+        }
+    }
+    func stopRecording() {
+        if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+        recording = false; pause(false)
+    }
+    func resetHotKey() {
+        if setHotKey(kVK_ANSI_Z, optionKey, "⌥Z") { hotkey = "⌥Z"; hotkeyNote = "Back to ⌥Z." }
+    }
+}
+
+/// How a key is written on a shortcut: letters in capitals, a few named keys spelled out.
+func keyName(_ e: NSEvent) -> String {
+    switch Int(e.keyCode) {
+    case kVK_Space: return "Space"
+    case kVK_Return: return "↩"
+    case kVK_Tab: return "⇥"
+    case kVK_Delete: return "⌫"
+    case kVK_LeftArrow: return "←"
+    case kVK_RightArrow: return "→"
+    case kVK_UpArrow: return "↑"
+    case kVK_DownArrow: return "↓"
+    default: break
+    }
+    if let k = e.specialKey, let i = [NSEvent.SpecialKey.f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19].firstIndex(of: k) { return "F\(i + 1)" }
+    return (e.charactersIgnoringModifiers ?? "?").uppercased()
+}
+
+struct SettingsSection<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title.uppercased()).font(tf(11, .bold)).foregroundStyle(.secondary).tracking(0.6)
+            VStack(alignment: .leading, spacing: 12) { content }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+}
+
+struct SwitchRow: View {
+    let title: String
+    var detail = ""
+    @Binding var on: Bool
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(tf(13, .medium))
+                if !detail.isEmpty { Text(detail).font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: $on).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var prefs: Prefs
+    var flat = false
+    var close: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("VoiceKey Settings").font(tf(18, .bold))
+                    Text("Changes save as you make them.").font(tf(12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 24, height: 24) }
+                    .buttonStyle(.plain).background(Color.primary.opacity(0.08), in: Circle()).keyboardShortcut(.cancelAction)
+            }
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 18) {
+                    SettingsSection(title: "Shortcut") {
+                        HStack(spacing: 10) {
+                            Text("Talk").font(tf(13, .medium))
+                            Spacer()
+                            if prefs.hotkey != "⌥Z" && !prefs.recording { Button("Reset", action: prefs.resetHotKey).controlSize(.small) }
+                            Button(action: prefs.record) {
+                                Text(prefs.recording ? "Press keys…" : prefs.hotkey).font(.system(size: 14, weight: .semibold, design: .rounded))
+                                    .frame(minWidth: 96).padding(.vertical, 6).padding(.horizontal, 10)
+                                    .background(prefs.recording ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(prefs.recording ? Color.accentColor : .clear, lineWidth: 1.5))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                        Text(prefs.hotkeyNote.isEmpty ? "Click the shortcut to change it." : prefs.hotkeyNote).font(tf(12)).foregroundStyle(.secondary)
+                        SwitchRow(title: "Hold to talk", detail: "Hold, talk, let go to send. Tapping always works too.", on: $prefs.hold)
+                        SwitchRow(title: "Send when I stop talking", detail: "Off: the mic stays open until you tap again.", on: $prefs.autosend)
+                        HStack {                        // always there, so the window never changes size
+                            Text("Pause of").font(tf(12)).foregroundStyle(.secondary)
+                            Slider(value: $prefs.delay, in: 1.5...8, step: 0.5).controlSize(.small)
+                            Text(String(format: "%.1f s", prefs.delay)).font(tf(12, .medium)).monospacedDigit().frame(width: 40, alignment: .trailing)
+                        }
+                        .disabled(!prefs.autosend).opacity(prefs.autosend ? 1 : 0.4)
+                    }
+                    SettingsSection(title: "Look and privacy") {
+                        SwitchRow(title: "Rounded font in the thread", on: $prefs.rounded)
+                        SwitchRow(title: "Keep my words in the log", detail: "For bug reports. Off: only timings and lengths.", on: $prefs.keepWords)
+                    }
+                }
+                .frame(width: 360)
+                SettingsSection(title: "Terminals") {
+                    ForEach(prefs.terminals) { r in
+                        HStack(spacing: 10) {
+                            Circle().fill(r.good ? Color.green : (r.state == "Not installed" ? Color.primary.opacity(0.25) : Color.orange)).frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(r.name).font(tf(13, .medium))
+                                Text(r.state).font(tf(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if prefs.busy == r.name { ProgressView().controlSize(.small) }
+                            else if let a = r.action { Button(a) { prefs.act(r) }.controlSize(.small) }
+                        }
+                    }
+                    if !prefs.terminalNote.isEmpty { Text(prefs.terminalNote).font(tf(12)).foregroundStyle(.secondary) }
+                    Text("Ghostty, VS Code and Cursor don't let VoiceKey see the screen, so it waits while Claude is in the middle of a step.")
+                        .font(tf(11)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(width: 340)
+            }
+        }
+        .padding(22)
+        .fixedSize()
+        .modifier(CardSurface(flat: flat))
+        .padding(14)
+    }
+}
 
 // MARK: - app
 
@@ -1072,7 +1591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
 
     let stateItem = NSMenuItem(title: "Mic off", action: nil, keyEquivalent: "")
     let talkHeader = NSMenuItem(title: "Which Claude session should hear you?", action: nil, keyEquivalent: "")
-    let toggleItem = NSMenuItem(title: "Start listening", action: #selector(toggle), keyEquivalent: "z")
+    let toggleItem = NSMenuItem(title: "Start listening", action: #selector(toggle), keyEquivalent: "")
+    let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
     let speakItem = NSMenuItem(title: "Speak replies out loud", action: #selector(toggleSpeak), keyEquivalent: "")
     let pinItem = NSMenuItem(title: "Keep conversation open", action: #selector(togglePin), keyEquivalent: "")
     let setupItem = NSMenuItem(title: "Set up VoiceKey…", action: #selector(showSetup), keyEquivalent: "")
@@ -1091,6 +1611,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     let setup = Setup()
     var setupWindow: NSWindow?
     var setupTimer: Timer?
+
+    let prefs = Prefs()
+    var settingsWindow: NSWindow?
+    @objc func showSettings() {
+        prefs.setHotKey = { [weak self] c, m, l in self?.setHotKey(code: c, mods: m, label: l) ?? false }
+        prefs.pause = { [weak self] p in self?.pauseHotKey(p) }
+        prefs.hotkey = hotkeyLabel; prefs.hotkeyNote = ""; prefs.terminalNote = ""; prefs.refresh()
+        if let w = settingsWindow { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
+        let host = NSHostingController(rootView: SettingsView(prefs: prefs, close: { [weak self] in self?.closeSettings() }))
+        let size = host.sizeThatFits(in: CGSize(width: 2000, height: 2000))
+        let w = SetupWindow(contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false; w.backgroundColor = .clear; w.hasShadow = true; w.isMovableByWindowBackground = true
+        w.contentViewController = host; w.center(); w.level = .floating; w.isReleasedWhenClosed = false
+        settingsWindow = w
+        NSApp.setActivationPolicy(.regular)
+        w.setContentSize(size); w.center()
+        w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { w.center() }
+    }
+    func closeSettings() {
+        prefs.stopRecording()
+        settingsWindow?.orderOut(nil); settingsWindow = nil
+        if setupWindow == nil { NSApp.setActivationPolicy(.accessory) }
+        render()
+    }
 
     @objc func showSetup() {
         setup.refresh()
@@ -1129,14 +1674,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         item.autosaveName = "VoiceKey"      // remembers its place; it is kept at the right end so a crowded bar never hides it
         menu = NSMenu(); menu.delegate = self; menu.autoenablesItems = false
         stateItem.isEnabled = false; talkHeader.isEnabled = false
-        toggleItem.target = self; toggleItem.keyEquivalentModifierMask = [.option]
+        toggleItem.target = self; settingsItem.target = self
         speakItem.target = self; pinItem.target = self
         menu.addItem(stateItem); menu.addItem(.separator())
         menu.addItem(talkHeader); menu.addItem(.separator())
         setupItem.target = self
         menu.addItem(toggleItem); menu.addItem(pinItem); menu.addItem(speakItem); menu.addItem(micItem); menu.addItem(.separator())
         loginItem.target = self
-        menu.addItem(setupItem); menu.addItem(loginItem); menu.addItem(.separator())
+        menu.addItem(settingsItem); menu.addItem(setupItem); menu.addItem(loginItem); menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit VoiceKey", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
 
@@ -1190,6 +1735,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             self.showLive(t); self.send(t)
         }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.demo"), object: nil, queue: .main) { [weak self] n in self?.demo(n.object as? String ?? "") }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.sethotkey"), object: nil, queue: .main) { [weak self] n in
+            let f = (n.object as? String ?? "").split(separator: ",").map(String.init)
+            guard let self, f.count == 3, let c = Int(f[0]), let m = Int(f[1]) else { return }
+            vlog("dev: set hotkey \(f[2]) -> \(self.setHotKey(code: c, mods: m, label: f[2]))")
+        }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.settings"), object: nil, queue: .main) { [weak self] _ in self?.showSettings() }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.pin"), object: nil, queue: .main) { [weak self] _ in self?.togglePin() }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.dump"), object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -1287,7 +1838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         vlog("key up after \(String(format: "%.2f", heldFor)) s, listening for \(listening ? String(format: "%.2f", Date().timeIntervalSince(listenStartedAt)) : "-") s")
         // Hold-to-talk only when the key was kept down well after the mic really began (it can take a second or two to start).
         // A tap, a slow tap, or a release while the mic is still starting all just leave it listening.
-        guard wasPress, listening, !busyToggle, Date().timeIntervalSince(listenStartedAt) > 1.5, heldFor > 1.5 else { return }
+        guard UserDefaults.standard.object(forKey: "holdToTalk") as? Bool ?? true, wasPress, listening, !busyToggle, Date().timeIntervalSince(listenStartedAt) > 1.5, heldFor > 1.5 else { return }
         stopListening()
     }
     var listenStartedAt = Date.distantPast
@@ -1310,7 +1861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     func startListening() {
         guard let t = target, t.deliverable else {
             hud.header("VOICEKEY", .secondary)
-            hud.note(target.map { "\"\($0.name)\" is \($0.stopped ? "paused. Type fg in its Terminal tab" : "not in a Terminal tab"), or pick another session from the mic menu." } ?? "No Claude session is open in Terminal. Start one, then press Option+Z.", hideAfter: 7)
+            hud.note(target.map { "\"\($0.name)\" is \($0.state). Pick another session from the menu bar." } ?? "No Claude session is open. Start one with claude, then press \(hotkeyLabel).", hideAfter: 7)
             return
         }
         busyToggle = true; talkingToID = t.id; stickyID = t.id
@@ -1433,7 +1984,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
     var lastRestart = Date.distantPast
     /// Off by default: the mic stays open until you tap again, so you can pause and think. Turn on with
     ///   defaults write com.jeremiahsleman.voicekey autosend -bool true
-    let autoSendOn = UserDefaults.standard.bool(forKey: "autosend")
+    var autoSendOn: Bool { UserDefaults.standard.bool(forKey: "autosend") }
+    var autoSendDelay: Double { UserDefaults.standard.object(forKey: "autosendDelay") as? Double ?? 3.0 }
     func heard(done: String, tentative: String) {
         lastWordAt = Date()
         let fresh = String(done.dropFirst(min(sentSoFar, done.count))).trimmingCharacters(in: .whitespaces)
@@ -1450,7 +2002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             self.send(now)
         }
         autoSend = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + autoSendDelay, execute: work)
     }
 
     func showLive(_ text: String) {
@@ -1476,7 +2028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
                 if rest.isEmpty {
                     if !self.awaiting { self.talkingToID = nil }
                     self.hud.chat.msgs.removeAll { $0.state == .live }
-                    if already == 0 { self.hud.header("VOICEKEY", .secondary); self.hud.note(l.buffers < 3 ? "No sound reached VoiceKey from \(self.mic.device?.name ?? "the mic"). Pick another mic in the menu bar menu." : "I didn't catch any words. Tap Option+Z, wait for red, then talk.", hideAfter: 7) }
+                    if already == 0 { self.hud.header("VOICEKEY", .secondary); self.hud.note(l.buffers < 3 ? "No sound reached VoiceKey from \(self.mic.device?.name ?? "the mic"). Pick another mic in the menu bar menu." : "I didn't catch any words. Tap \(hotkeyLabel), wait for red, then talk.", hideAfter: 7) }
                     else { self.hud.header((self.target?.name ?? "VoiceKey").uppercased(), self.awaiting ? .green : .secondary); self.hud.show(hideAfter: self.awaiting ? 180 : 4) }
                     return
                 }
@@ -1512,11 +2064,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
                 self.hud.chat.working = true; self.hud.chat.activity = ""
                 if !self.listening { self.hud.header(t.name.uppercased(), .green) }
                 self.hud.show(hideAfter: self.listening ? nil : 180)
-            case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its Terminal tab, then say it again.", text)
+            case .paused: mark(.failed); self.fail("\"\(t.name)\" is paused. Type fg in its \(t.host.name) tab, then say it again.", text)
             case .asking: mark(.failed); self.fail("Claude is asking a question in that tab. Answer it there first.", text)
-            case .gone: mark(.failed); self.fail("That Claude session has closed. Pick another from the mic menu.", text)
-            case .noTab: mark(.failed); self.fail("VoiceKey types into Apple's Terminal app, and \"\(t.name)\" is running somewhere else (iTerm, VS Code…).", text)
-            case .notAllowed: mark(.failed); self.fail("VoiceKey isn't allowed to type into Terminal yet. Click Allow on the macOS question, or switch it on in System Settings → Privacy & Security → Automation → VoiceKey → Terminal.", text)
+            case .midStep: mark(.failed); self.fail("Claude is in the middle of a step in \(t.host.name), and VoiceKey can't see that screen to know whether it's asking you something. Try again when it's done.", text)
+            case .gone: mark(.failed); self.fail("That Claude session has closed. Pick another from the menu bar.", text)
+            case .noTab: mark(.failed); self.fail(t.host.supported ? "VoiceKey couldn't find the \(t.host.name) tab for \"\(t.name)\"." : "\"\(t.name)\" runs in \(t.host.name), which VoiceKey can't type into. It works with Terminal, iTerm2, Ghostty, VS Code and Cursor.", text)
+            case .ambiguous: mark(.failed); self.fail("Several Ghostty tabs are in the same folder as \"\(t.name)\", and VoiceKey can't tell which one is Claude.", text)
+            case .noBridge: mark(.failed); self.fail("To type into \(t.host.name), VoiceKey needs its small bridge extension. Install it from VoiceKey Settings → Terminals, then try again.", text)
+            case .notAllowed: mark(.failed); self.fail("VoiceKey isn't allowed to type into \(t.host.name) yet. Click Allow on the macOS question, or switch it on in System Settings → Privacy & Security → Automation → VoiceKey.", text)
             case .failed(let why): mark(.failed); self.fail("Could not send: \(why)", text)
             }
         }
@@ -1591,7 +2146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         if !speak { stopSpeaking() }
         render()
         if !listening { hud.header("VOICEKEY", .secondary) }
-        hud.note(speak ? "Claude's replies will be read out loud. Option+Z or Esc stops the voice." : "Replies are text only.")
+        hud.note(speak ? "Claude's replies will be read out loud. \(hotkeyLabel) or Esc stops the voice." : "Replies are text only.")
     }
     /// Reads a reply aloud in the Mac's own voice (System Settings → Accessibility → Spoken Content), lighting up the words as they are said.
     func say(_ text: String, id: UUID?) {
@@ -1637,8 +2192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         guard item != nil else { return }
         item.button?.image = menuGlyph(listening: listening)
         let name = target?.name
-        stateItem.title = !hotKeyOK ? "Option+Z is taken by another app. Use Start listening below." : (listening ? "Listening → \(name ?? "")  (Esc cancels)" : (name.map { "Mic off. Option+Z talks to \($0)" } ?? "Mic off. No Claude session open"))
-        toggleItem.title = listening ? "Stop and send" : "Start listening"
+        stateItem.title = !hotKeyOK ? "\(hotkeyLabel) is taken by another app. Pick another in Settings." : (listening ? "Listening → \(name ?? "")  (Esc cancels)" : (name.map { "Mic off. \(hotkeyLabel) talks to \($0)" } ?? "Mic off. No Claude session open"))
+        toggleItem.title = listening ? "Stop and send  (\(hotkeyLabel))" : "Start listening  (\(hotkeyLabel))"
         speakItem.state = speak ? .on : .off
         pinItem.state = hud.chat.pinned ? .on : .off
     }
@@ -1647,7 +2202,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
 
     var escapeKey: EventHotKeyRef?
     var hotKeyOK = true
+    var handlerInstalled = false
     func registerHotKey() {
+        if !handlerInstalled { handlerInstalled = true; installHotKeyHandler() }
+        if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil }
+        let d = UserDefaults.standard
+        let code = d.object(forKey: "hotKeyCode") as? Int ?? kVK_ANSI_Z
+        let mods = d.object(forKey: "hotKeyMods") as? Int ?? optionKey
+        let id = EventHotKeyID(signature: OSType(0x564B_4559), id: 1)   // 'VKEY'
+        let status = RegisterEventHotKey(UInt32(code), UInt32(mods), id, GetApplicationEventTarget(), 0, &hotKey)
+        hotKeyOK = status == noErr
+        vlog(status == noErr ? "\(hotkeyLabel) registered" : "\(hotkeyLabel) could NOT be registered (\(status))")
+    }
+    func pauseHotKey(_ paused: Bool) {
+        if paused { if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil } } else { registerHotKey() }
+    }
+    /// Switch to a new hotkey; if another app already has it, keep the old one and say no.
+    func setHotKey(code: Int, mods: Int, label: String) -> Bool {
+        let d = UserDefaults.standard
+        let old = (d.object(forKey: "hotKeyCode"), d.object(forKey: "hotKeyMods"), d.object(forKey: "hotKeyLabel"))
+        d.set(code, forKey: "hotKeyCode"); d.set(mods, forKey: "hotKeyMods"); d.set(label, forKey: "hotKeyLabel")
+        registerHotKey()
+        if !hotKeyOK {
+            for (k, v) in [("hotKeyCode", old.0), ("hotKeyMods", old.1), ("hotKeyLabel", old.2)] { if let v { d.set(v, forKey: k) } else { d.removeObject(forKey: k) } }
+            registerHotKey(); render(); return false
+        }
+        render(); setup.objectWillChange.send(); return true
+    }
+    func installHotKeyHandler() {
         var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
                      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
@@ -1661,10 +2243,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
             }
             return noErr
         }, 2, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
-        let id = EventHotKeyID(signature: OSType(0x564B_4559), id: 1)   // 'VKEY'
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Z), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
-        hotKeyOK = status == noErr
-        vlog(status == noErr ? "Option+Z registered" : "Option+Z could NOT be registered (\(status))")
     }
     /// Escape cancels, but only while the mic is on: the key belongs to every other app the rest of the time.
     func setEscape(_ on: Bool) {
@@ -1719,6 +2297,36 @@ func selfTest() -> Int32 {
     check("derived name replaced", parseSession(js(10, ",\"nameSource\":\"derived\""), states: states)?.name == "New session")
     check("garbage json dropped", parseSession(Data("{not json".utf8), states: states) == nil)
     check("folder", parseSession(js(10), states: states)?.folder == "proj")
+    // which app a session runs in
+    check("host Terminal", Host.from("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal") == .terminal)
+    check("host iTerm2", Host.from("/Applications/iTerm.app/Contents/MacOS/iTerm2") == .iterm)
+    check("host Ghostty", Host.from("/Applications/Ghostty.app/Contents/MacOS/ghostty") == .ghostty)
+    check("host VS Code helper", Host.from("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper") == .vscode)
+    check("host Cursor", Host.from("/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper") == .cursor)
+    check("host other app", Host.from("/Applications/Warp.app/Contents/MacOS/stable") == .other("Warp"))
+    check("plain shell is not a host", Host.from("-zsh") == nil && Host.from("/bin/zsh") == nil)
+    let tree: PTree = [500: (400, "claude"), 400: (300, "-zsh"), 300: (200, "/usr/bin/login"), 200: (1, "/Applications/iTerm.app/Contents/MacOS/iTerm2"),
+                       600: (550, "claude"), 550: (540, "/bin/zsh"), 540: (1, "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"),
+                       700: (650, "claude"), 650: (1, "/bin/zsh")]
+    check("walks up to iTerm2", hostOf(500, tree) == .iterm)
+    check("walks up to VS Code", hostOf(600, tree) == .vscode)
+    check("no app found is unsupported", !hostOf(700, tree).supported)
+    check("unsupported host not deliverable", parseSession(js(10), states: states, tree: [10: (9, "zsh"), 9: (1, "/Applications/Warp.app/Contents/MacOS/stable")])?.deliverable == false)
+    check("shell pid recorded", parseSession(js(10), states: states, tree: [10: (9, "zsh"), 9: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty")])?.shellPid == 9)
+    // Ghostty: one terminal per folder, or the one whose title has the session name
+    let rows = [["1", "/x/proj", "zsh"], ["2", "/x/other", "zsh"], ["3", "/x/two", "✳ Fix login"], ["4", "/x/two", "zsh"], ["5", "/x/three", "a"], ["6", "/x/three/", "b"]]
+    check("ghostty single folder match", pickGhosttyTerminal(rows, cwd: "/x/proj", name: "N") == "1")
+    check("ghostty title breaks a tie", pickGhosttyTerminal(rows, cwd: "/x/two", name: "Fix login") == "3")
+    check("ghostty unresolved tie refuses", pickGhosttyTerminal(rows, cwd: "/x/three", name: "Q") == nil)
+    check("ghostty no match", pickGhosttyTerminal(rows, cwd: "/nope", name: "N") == nil)
+    // mid-step: a tool_use without its result
+    let useLine = #"{"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}"#
+    let resLine = #"{"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#
+    check("open tool use is mid-step", openToolUses(useLine))
+    check("answered tool use is not mid-step", !openToolUses(useLine + "\n" + resLine))
+    check("plain text is not mid-step", !openToolUses(#"{"message":{"content":[{"type":"text","text":"hi"}]}}"#))
+    check("probe stops at punctuation", probe("Can you check why, please") == "Can you check why")
+    check("probe short falls back", probe("Hi, there") == "Hi, there")
     check("deliver refuses a dead pid", deliver("x", to: CSession(pid: 999_999, id: "x", name: "x", cwd: "", status: "idle", tty: "/dev/ttys999", foreground: true, stopped: false, updated: 0)) == .gone)
     // a tab that is asking a question must not be typed into
     check("asking: permission prompt", tabIsAsking("Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel"))
@@ -1790,6 +2398,12 @@ func transcribeFile(_ path: String) -> Int32 {
 
 let args = CommandLine.arguments
 if args.contains("--selftest") { exit(selfTest()) }
+if let i = args.firstIndex(of: "--midstep"), i + 1 < args.count { print(transcriptMidStep(args[i + 1])); exit(0) }
+if let i = args.firstIndex(of: "--bridge"), i + 1 < args.count {      // talk to a running VoiceKey Bridge: --bridge '{"op":"find","pids":[123]}'
+    let req = (try? JSONSerialization.jsonObject(with: Data(args[i + 1].utf8)) as? [String: Any]) ?? [:]
+    for sk in bridgeSockets() { print(sk, bridgeCall(sk, req).map { String(describing: $0) } ?? "no answer") }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--render-glyph"), i + 1 < args.count {
     _ = NSApplication.shared
     let out = NSImage(size: NSSize(width: 72, height: 36)); out.lockFocus()
@@ -1798,6 +2412,19 @@ if let i = args.firstIndex(of: "--render-glyph"), i + 1 < args.count {
     menuGlyph(listening: true).draw(in: NSRect(x: 36, y: 0, width: 36, height: 36)); out.unlockFocus()
     let rep = NSBitmapImageRep(data: out.tiffRepresentation!)!
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[i + 1])); exit(0)
+}
+if let i = args.firstIndex(of: "--render-settings"), i + 1 < args.count {
+    _ = NSApplication.shared
+    let code: Int32 = MainActor.assumeIsolated {
+        let p = Prefs(); p.autosend = true
+        p.terminals = [TermRow(name: "Terminal", state: "Allowed", good: true), TermRow(name: "iTerm2", state: "Not installed", good: false),
+                       TermRow(name: "Ghostty", state: "Allowed. Tabs are matched by folder.", good: true), TermRow(name: "VS Code", state: "Bridge installed", good: true, action: "Reinstall"),
+                       TermRow(name: "Cursor", state: "Needs the VoiceKey Bridge extension", good: false, action: "Install")]
+        let r = ImageRenderer(content: SettingsView(prefs: p, flat: true, close: {}).background(Color(white: 0.05)).environment(\.colorScheme, .dark)); r.scale = 2
+        guard let img = r.nsImage, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return 1 }
+        do { try png.write(to: URL(fileURLWithPath: args[i + 1])); return 0 } catch { return 1 }
+    }
+    exit(code)
 }
 if let i = args.firstIndex(of: "--render-setup"), i + 1 < args.count {
     _ = NSApplication.shared

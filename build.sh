@@ -37,11 +37,43 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$TMP/AppIcon.iconset" -o "$TMP/AppIcon.icns"
 
+echo "Packing the VS Code bridge…"
+BR="$TMP/bridge"; rm -rf "$BR"; mkdir -p "$BR/extension"
+cp tools/vscode-bridge/package.json tools/vscode-bridge/extension.js tools/vscode-bridge/README.md "$BR/extension/"
+cp LICENSE "$BR/extension/LICENSE.txt"
+BV=$(/usr/bin/python3 -c 'import json;print(json.load(open("tools/vscode-bridge/package.json"))["version"])')
+cat > "$BR/[Content_Types].xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" ContentType="application/json"/><Default Extension=".js" ContentType="application/javascript"/><Default Extension=".md" ContentType="text/markdown"/><Default Extension=".txt" ContentType="text/plain"/><Default Extension=".vsixmanifest" ContentType="text/xml"/></Types>
+XML
+cat > "$BR/extension.vsixmanifest" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="voicekey-bridge" Version="$BV" Publisher="jeremiahsleman"/>
+    <DisplayName>VoiceKey Bridge</DisplayName>
+    <Description xml:space="preserve">Lets the VoiceKey Mac app type what you say into the terminal where Claude Code runs.</Description>
+    <Categories>Other</Categories>
+    <Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.80.0"/></Properties>
+    <License>extension/LICENSE.txt</License>
+  </Metadata>
+  <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation>
+  <Dependencies/>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true"/>
+  </Assets>
+</PackageManifest>
+XML
+(cd "$BR" && rm -f ../voicekey-bridge.vsix && zip -q -X -r ../voicekey-bridge.vsix "[Content_Types].xml" extension.vsixmanifest extension)
+
 echo "Assembling VoiceKey.app…"
 rm -rf dist/VoiceKey.app; mkdir -p dist/VoiceKey.app/Contents/MacOS dist/VoiceKey.app/Contents/Resources
 cp Info.plist dist/VoiceKey.app/Contents/Info.plist
 cp "$TMP/VoiceKey" dist/VoiceKey.app/Contents/MacOS/VoiceKey
 cp "$TMP/AppIcon.icns" dist/VoiceKey.app/Contents/Resources/AppIcon.icns
+cp "$TMP/voicekey-bridge.vsix" dist/VoiceKey.app/Contents/Resources/voicekey-bridge.vsix
 codesign --force --options runtime --entitlements entitlements.plist -s "$SIGN" dist/VoiceKey.app
 echo "Built dist/VoiceKey.app (signed: $([ "$SIGN" = "-" ] && echo ad-hoc || echo "$SIGN"))"
 
