@@ -111,6 +111,9 @@ func hostOf(_ pid: Int32, _ tree: PTree) -> Host {
     var p = tree[pid]?.ppid ?? 0
     for _ in 0..<40 {
         guard p > 1, let n = tree[p] else { break }
+        // a multiplexer between Claude and the app: the tab's tty is not Claude's, so the app can't be typed into
+        let base = (n.comm.trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent.lowercased()
+        if ["screen", "tmux", "zellij", "abduco", "dtach", "mosh-client", "mosh-server", "ssh", "sshd"].contains(base) || base.hasPrefix("tmux:") { return .other(base.hasPrefix("tmux") ? "tmux" : base) }
         if let h = Host.from(n.comm) { return h }
         p = n.ppid
     }
@@ -125,7 +128,15 @@ func run(_ path: String, _ args: [String]) -> String {
     return String(data: data, encoding: .utf8) ?? ""
 }
 
-typealias PState = (tty: String, stat: String, comm: String)
+typealias PState = (tty: String, stat: String, comm: String, args: String?)     // args only where a test supplies them
+/// True for an interactive Claude Code chat. Newer versions say so in the session file (kind, entrypoint); for older
+/// ones the command line is checked for the one-shot flags.
+func chatSession(kind: String?, entrypoint: String?, args: () -> String) -> Bool {
+    if let kind, kind != "interactive" { return false }
+    if let entrypoint { return entrypoint == "cli" }
+    let words = args().split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+    return !words.contains { $0 == "-p" || $0 == "--print" || $0.hasPrefix("--print=") || $0 == "--output-format" || $0 == "--input-format" }
+}
 
 /// pid -> (tty, stat, program) for the given pids, from one ps call. A pid that is gone is absent.
 func processStates(_ pids: [Int32]) -> [Int32: PState] {
@@ -134,7 +145,7 @@ func processStates(_ pids: [Int32]) -> [Int32: PState] {
     for line in run("/bin/ps", ["-o", "pid=,tty=,stat=,comm=", "-p", pids.map(String.init).joined(separator: ",")]).split(separator: "\n") {
         let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
         guard f.count >= 4, let pid = Int32(f[0]) else { continue }
-        map[pid] = (String(f[1]), String(f[2]), f[3].trimmingCharacters(in: .whitespaces))
+        map[pid] = (String(f[1]), String(f[2]), f[3].trimmingCharacters(in: .whitespaces), nil)
     }
     return map
 }
@@ -148,11 +159,25 @@ func isClaude(_ comm: String) -> Bool {
     return base == "claude" || base == "node" || c.contains("/claude/versions/")
 }
 
+/// A session name fit for one menu line and the thread header: one line, no invisible or direction characters, 60 at most.
+func displayName(_ raw: String) -> String {
+    var n = String(String.UnicodeScalarView(raw.unicodeScalars.map { u -> Unicode.Scalar in
+        CharacterSet.controlCharacters.contains(u) || CharacterSet.newlines.contains(u) || u.properties.isWhitespace || (u.properties.generalCategory == .format && u.value != 0x200D) ? " " : u
+    }))
+    while n.contains("  ") { n = n.replacingOccurrences(of: "  ", with: " ") }
+    n = n.trimmingCharacters(in: .whitespaces)
+    if n.count > 60 { n = String(n.prefix(59)).trimmingCharacters(in: .whitespaces) + "…" }
+    return n
+}
 func parseSession(_ data: Data, states: [Int32: PState], tree: PTree = [:]) -> CSession? {
     guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pidN = j["pid"] as? Int, let pid = Int32(exactly: pidN), pid > 0, let id = j["sessionId"] as? String, !id.isEmpty else { return nil }
     // the pid must be alive AND still be Claude: a pid can be handed to another program after Claude exits
     guard let st = states[pid], isClaude(st.comm) else { return nil }
+    // Only the chat you type into. A one-shot run (claude -p, the SDK) also writes a session file, but it does not read
+    // the keyboard: words typed into its tab would be run by the shell as a command when it exits.
+    guard chatSession(kind: j["kind"] as? String, entrypoint: j["entrypoint"] as? String, args: { st.args ?? run("/bin/ps", ["-o", "args=", "-p", String(pid)]) }) else { return nil }
     var name = (j["name"] as? String) ?? ""
+    name = displayName(name)
     if name.isEmpty || (j["nameSource"] as? String) == "derived" { name = "New session" }
     let tty = st.tty.hasPrefix("tty") ? "/dev/" + st.tty : ""
     return CSession(pid: pid, id: id, name: name, cwd: (j["cwd"] as? String) ?? "", status: (j["status"] as? String) ?? "idle",
@@ -1846,6 +1871,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.settings"), object: nil, queue: .main) { [weak self] _ in self?.showSettings() }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.pin"), object: nil, queue: .main) { [weak self] _ in self?.togglePin() }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.record"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }; self.showSettings(); if !self.prefs.recording { self.prefs.record() }
+        }
+        dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.prefs"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            vlog("dev prefs: hotkey=\(self.prefs.hotkey) recording=\(self.prefs.recording) note=\(self.prefs.hotkeyNote) saved=\(UserDefaults.standard.string(forKey: "hotKeyLabel") ?? "default") ok=\(self.hotKeyOK) key=\(NSApp.keyWindow != nil)")
+        }
         dn.addObserver(forName: .init("com.jeremiahsleman.voicekey.dump"), object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             vlog("dump listening=\(self.listening) mic=\(self.mic.running) speak=\(self.speak) pinned=\(self.hud.chat.pinned) awaiting=\(self.awaiting) target=\(self.target?.name ?? "none") sessions=\(self.sessions.map { "\($0.name)[\($0.state)]" }) msgs=\(self.hud.chat.msgs.count) buffers=\(self.listen?.buffers ?? -1) loudest=\(self.listen?.top ?? -1) panel=\(self.hud.panel.frame)")
@@ -2430,13 +2462,32 @@ func selfTest() -> Int32 {
     check("probe of emoji and accents", #"{"content":"café 🎉 ok"}"#.contains(probe("café 🎉 ok")))
     // broken session files never crash or pass
     for (label, raw) in [("not json", "{oops"), ("empty", ""), ("pid as text", #"{"pid":"12","sessionId":"x"}"#), ("no id", #"{"pid":12}"#), ("array", "[1,2]"), ("huge pid", #"{"pid":99999999999,"sessionId":"x"}"#)] {
-        check("session file \(label) is ignored", parseSession(Data(raw.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude")]) == nil)
+        check("session file \(label) is ignored", parseSession(Data(raw.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude", args: "claude")]) == nil)
     }
     // sending to a session that is gone, or to a pid that isn't Claude
     let ghost = CSession(pid: 999_999, id: "x", name: "ghost", cwd: "/", status: "idle", tty: "/dev/ttys099", foreground: true, stopped: false, updated: 0)
     check("dead session is gone", deliver("hello", to: ghost) == .gone)
     var me = ghost; me.pid = getpid()
     check("non-Claude pid is gone", deliver("hello", to: me) == .gone)
+    check("chat session: cli is a chat", chatSession(kind: "interactive", entrypoint: "cli", args: { "" }))
+    check("chat session: claude -p is not", !chatSession(kind: "interactive", entrypoint: "sdk-cli", args: { "claude" }))
+    check("chat session: other kinds are not", !chatSession(kind: "background", entrypoint: "cli", args: { "claude" }))
+    check("chat session: old version, plain claude", chatSession(kind: nil, entrypoint: nil, args: { "claude --model opus" }))
+    check("chat session: old version, -p", !chatSession(kind: nil, entrypoint: nil, args: { "claude -p hello" }))
+    check("chat session: old version, --print", !chatSession(kind: nil, entrypoint: nil, args: { "/usr/local/bin/claude --print --output-format json" }))
+    check("chat session: a prompt that mentions -p inside quotes is one word to ps, still refused (safe side)", !chatSession(kind: nil, entrypoint: nil, args: { "claude -p" }))
+    let oneShot = #"{"pid":12,"sessionId":"x","kind":"interactive","entrypoint":"sdk-cli"}"#
+    check("claude -p session file is ignored", parseSession(Data(oneShot.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude", args: "claude -p hi")]) == nil)
+    let chat = #"{"pid":12,"sessionId":"x","kind":"interactive","entrypoint":"cli"}"#
+    check("chat session file is kept", parseSession(Data(chat.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude", args: "claude")]) != nil)
+    let scr: PTree = [50: (49, "claude"), 49: (48, "zsh"), 48: (47, "SCREEN"), 47: (46, "screen"), 46: (45, "-bash"), 45: (44, "login"), 44: (1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")]
+    check("claude inside screen is not typed into", hostOf(50, scr) == .other("screen") && !Host.other("screen").supported)
+    let tmx: PTree = [60: (59, "claude"), 59: (58, "-zsh"), 58: (1, "tmux: server")]
+    check("claude inside tmux is not typed into", hostOf(60, tmx) == .other("tmux"))
+    check("name: line breaks and tabs flattened", displayName("Fix\nthe\tlogin") == "Fix the login")
+    check("name: direction override removed", !displayName("abc\u{202E}def").unicodeScalars.contains { $0.value == 0x202E })
+    check("name: long name cut to 60", displayName(String(repeating: "word ", count: 50)).count == 60)
+    check("name: only spaces becomes New session", parseSession(Data(#"{"pid":12,"sessionId":"x","name":" \n "}"#.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude", args: "claude")])?.name == "New session")
     check("claude is Claude", isClaude("claude") && isClaude("/Users/x/.local/bin/claude") && isClaude("node"))
     check("padded ps name is Claude", isClaude("   claude"))
     check("live sessions are found", processStates([getpid()])[getpid()]?.comm.first?.isWhitespace == false)
@@ -2466,7 +2517,7 @@ func selfTest() -> Int32 {
     check("sanitize keeps accents and emoji", sanitize("café 👍 naïve") == "café 👍 naïve")
     check("applescript quoting", appleScriptString("say \"hi\" \\ there") == "\"say \\\"hi\\\" \\\\ there\"")
     // sessions
-    let states: [Int32: PState] = [10: ("ttys001", "S+", "claude"), 11: ("ttys002", "T", "claude"), 12: ("??", "S", "claude"), 13: ("ttys003", "S+", "-zsh"), 14: ("ttys004", "S", "claude")]
+    let states: [Int32: PState] = [10: ("ttys001", "S+", "claude", "claude"), 11: ("ttys002", "T", "claude", "claude"), 12: ("??", "S", "claude", "claude"), 13: ("ttys003", "S+", "-zsh", "claude"), 14: ("ttys004", "S", "claude", "claude")]
     func js(_ pid: Int, _ extra: String = "") -> Data { Data("{\"pid\":\(pid),\"sessionId\":\"id\(pid)\",\"cwd\":\"/x/proj\",\"name\":\"N\(pid)\",\"status\":\"busy\",\"updatedAt\":5\(extra)}".utf8) }
     check("session foreground deliverable", parseSession(js(10), states: states)?.deliverable == true)
     check("session paused not deliverable", parseSession(js(11), states: states).map { !$0.deliverable && $0.stopped } == true)
