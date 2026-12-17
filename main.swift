@@ -502,6 +502,28 @@ final class Mic {
     }
 }
 
+
+/// The VoiceKey mark for the menu bar: a speech bubble with five waveform bars cut out of it.
+/// Black template image normally (macOS tints it), red while listening.
+func menuGlyph(listening: Bool) -> NSImage {
+    let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        let bubble = NSBezierPath(ovalIn: NSRect(x: 1.2, y: 4.2, width: 15.6, height: 12.3))
+        let tail = NSBezierPath()
+        tail.move(to: NSPoint(x: 3.6, y: 6.8)); tail.line(to: NSPoint(x: 1.4, y: 1.6)); tail.line(to: NSPoint(x: 7.4, y: 4.9)); tail.close()
+        (listening ? NSColor.systemRed : NSColor.black).setFill()
+        bubble.fill(); tail.fill()
+        NSGraphicsContext.current?.compositingOperation = .destinationOut
+        let xs: [CGFloat] = [5.0, 7.0, 9.0, 11.0, 13.0], hs: [CGFloat] = [2.6, 4.8, 6.6, 4.8, 2.6]
+        for (x, h) in zip(xs, hs) {
+            NSBezierPath(roundedRect: NSRect(x: x - 0.65, y: 10.35 - h / 2, width: 1.3, height: h), xRadius: 0.65, yRadius: 0.65).fill()
+        }
+        return true
+    }
+    img.isTemplate = !listening
+    img.accessibilityDescription = "VoiceKey"
+    return img
+}
+
 // MARK: - the thread at the top right
 
 /// The thread's typeface: "" is the system font, "rounded" its rounded cut, anything else an installed family.
@@ -1613,8 +1635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
 
     func render() {
         guard item != nil else { return }
-        let img = NSImage(systemSymbolName: listening ? "mic.fill" : "mic", accessibilityDescription: "Voice")
-        if listening { item.button?.image = img?.withSymbolConfiguration(.init(paletteColors: [.systemRed])) } else { img?.isTemplate = true; item.button?.image = img }
+        item.button?.image = menuGlyph(listening: listening)
         let name = target?.name
         stateItem.title = !hotKeyOK ? "Option+Z is taken by another app. Use Start listening below." : (listening ? "Listening → \(name ?? "")  (Esc cancels)" : (name.map { "Mic off. Option+Z talks to \($0)" } ?? "Mic off. No Claude session open"))
         toggleItem.title = listening ? "Stop and send" : "Start listening"
@@ -1769,6 +1790,15 @@ func transcribeFile(_ path: String) -> Int32 {
 
 let args = CommandLine.arguments
 if args.contains("--selftest") { exit(selfTest()) }
+if let i = args.firstIndex(of: "--render-glyph"), i + 1 < args.count {
+    _ = NSApplication.shared
+    let out = NSImage(size: NSSize(width: 72, height: 36)); out.lockFocus()
+    NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 36, height: 36).fill()
+    menuGlyph(listening: false).draw(in: NSRect(x: 0, y: 0, width: 36, height: 36))
+    menuGlyph(listening: true).draw(in: NSRect(x: 36, y: 0, width: 36, height: 36)); out.unlockFocus()
+    let rep = NSBitmapImageRep(data: out.tiffRepresentation!)!
+    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[i + 1])); exit(0)
+}
 if let i = args.firstIndex(of: "--render-setup"), i + 1 < args.count {
     _ = NSApplication.shared
     let code: Int32 = MainActor.assumeIsolated {

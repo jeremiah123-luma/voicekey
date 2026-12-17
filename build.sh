@@ -27,8 +27,9 @@ echo "Running self-tests…"
 grep -E "ALL PASSED" "$TMP/tests.txt"
 
 echo "Making the icon…"
-swiftc -O tools/icon.swift -o "$TMP/icon" 2>&1 | grep -E "error:" -A4 && exit 1 || true
-"$TMP/icon" "$TMP/icon.png"
+if [ -f assets/AppIcon.png ]; then cp assets/AppIcon.png "$TMP/icon.png"
+else swiftc -O tools/icon.swift -o "$TMP/icon" 2>&1 | grep -E "error:" -A4 && exit 1 || true
+  "$TMP/icon" "$TMP/icon.png"; fi
 mkdir -p "$TMP/AppIcon.iconset"
 for s in 16 32 128 256 512; do
   sips -z $s $s "$TMP/icon.png" --out "$TMP/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
