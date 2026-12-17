@@ -77,7 +77,7 @@ enum Host: Equatable {
 }
 
 struct CSession: Equatable {
-    let pid: Int32, id: String, name: String, cwd: String, status: String
+    var pid: Int32; let id: String, name: String, cwd: String, status: String
     let tty: String          // "/dev/ttys002", or "" when it has no terminal
     let foreground: Bool     // Claude is the program reading the keyboard in that tab
     let stopped: Bool        // paused with Ctrl+Z
@@ -134,16 +134,22 @@ func processStates(_ pids: [Int32]) -> [Int32: PState] {
     for line in run("/bin/ps", ["-o", "pid=,tty=,stat=,comm=", "-p", pids.map(String.init).joined(separator: ",")]).split(separator: "\n") {
         let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
         guard f.count >= 4, let pid = Int32(f[0]) else { continue }
-        map[pid] = (String(f[1]), String(f[2]), String(f[3]))
+        map[pid] = (String(f[1]), String(f[2]), f[3].trimmingCharacters(in: .whitespaces))
     }
     return map
 }
 
-func isClaude(_ comm: String) -> Bool { let c = comm.lowercased(); return c.contains("claude") || c.hasSuffix("node") }
+/// Claude Code's process: the `claude` program (or a versioned copy of it), or node for npm installs. Not the Claude
+/// desktop app or anything else that merely has "claude" in its path.
+func isClaude(_ comm: String) -> Bool {
+    let c = comm.trimmingCharacters(in: .whitespaces).lowercased()
+    if c.contains(".app/") { return false }
+    let base = (c as NSString).lastPathComponent
+    return base == "claude" || base == "node" || c.contains("/claude/versions/")
+}
 
 func parseSession(_ data: Data, states: [Int32: PState], tree: PTree = [:]) -> CSession? {
-    guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pidN = j["pid"] as? Int, let id = j["sessionId"] as? String else { return nil }
-    let pid = Int32(pidN)
+    guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pidN = j["pid"] as? Int, let pid = Int32(exactly: pidN), pid > 0, let id = j["sessionId"] as? String, !id.isEmpty else { return nil }
     // the pid must be alive AND still be Claude: a pid can be handed to another program after Claude exits
     guard let st = states[pid], isClaude(st.comm) else { return nil }
     var name = (j["name"] as? String) ?? ""
@@ -184,7 +190,9 @@ enum Delivery: Equatable { case sent, paused, asking, midStep, noTab, notAllowed
 func tabIsAsking(_ contents: String) -> Bool {
     let tail = contents.split(separator: "\n", omittingEmptySubsequences: true).suffix(16).joined(separator: "\n")
     if tail.contains("Esc to cancel") || tail.contains("Enter to select") || tail.contains("Enter to confirm") || tail.contains("(y/n)") || tail.contains("[y/N]") || tail.contains("[Y/n]") { return true }
-    return tail.range(of: "❯\\s*\\d+\\.\\s", options: .regularExpression) != nil
+    let lines = tail.split(separator: "\n").map(String.init)
+    guard let i = lines.lastIndex(where: { $0.range(of: "^\\s*❯\\s*\\d+\\.\\s", options: .regularExpression) != nil }) else { return false }
+    return lines.indices.contains { $0 != i && abs($0 - i) <= 6 && lines[$0].range(of: "^\\s*\\d+\\.\\s", options: .regularExpression) != nil }
 }
 
 /// Types the text into the Terminal tab where that session runs, and presses Return.
@@ -212,7 +220,7 @@ func deliver(_ text: String, to s: CSession) -> Delivery {
             if tty of t is \(appleScriptString(s.tty)) then
               set shown to history of t
               set n to count of paragraphs of shown
-              set firstLine to n - 18
+              set firstLine to n - 60
               if firstLine < 1 then set firstLine to 1
               set AppleScript's text item delimiters to linefeed
               set tailText to (paragraphs firstLine thru n of shown) as text
@@ -308,12 +316,22 @@ func pressReturn(_ tty: String) {
     var e: NSDictionary?; NSAppleScript(source: src)?.executeAndReturnError(&e)
 }
 
-/// True when the words are still in Claude's prompt box, not sent: the last prompt line on screen holds the start of them.
+/// True when the words are still in Claude's prompt box, not sent. The box is what sits between Claude Code's last two
+/// divider lines. A long message can be taller than what's read, and Claude Code shows a long paste as "[Pasted text #n]"
+/// followed by only its end, so the box is matched on the end of the words, spaces ignored.
 func inputStillPending(_ shown: String, _ text: String) -> Bool {
     let lines = shown.split(separator: "\n", omittingEmptySubsequences: true).map { $0.trimmingCharacters(in: .whitespaces) }
-    guard let last = lines.last(where: { $0.hasPrefix("❯") }) else { return false }
-    let words = String(text.prefix(28)).trimmingCharacters(in: .whitespaces)
-    return !words.isEmpty && last.contains(words)
+    let dividers = lines.indices.filter { lines[$0].hasPrefix("──") }
+    guard let bottom = dividers.last else { return false }
+    let top = dividers.dropLast().last.map { $0 + 1 } ?? 0
+    guard top < bottom else { return false }
+    let box = lines[top..<bottom].joined(separator: "")
+    func squash(_ x: String) -> String { x.filter { !$0.isWhitespace } }
+    let inBox = squash(box.hasPrefix("❯") ? String(box.dropFirst()) : box)
+    guard !inBox.isEmpty else { return false }
+    if inBox.contains("[Pastedtext") { return true }
+    let end = squash(String(text.suffix(24))), start = squash(String(text.prefix(28)))
+    return (!end.isEmpty && inBox.contains(end)) || (!start.isEmpty && inBox.contains(start))
 }
 
 /// Deliveries run one at a time, in order, off the main thread: macOS can hold the first one behind a permission dialog.
@@ -367,7 +385,7 @@ func itermScript(_ tty: String, _ body: String) -> String {
 func itermTail(_ tty: String) -> String? {
     let (r, code) = runAppleScript(itermScript(tty, "return contents"))
     guard code == 0, let r, r != "notab" else { return nil }
-    return r.split(separator: "\n", omittingEmptySubsequences: false).suffix(30).joined(separator: "\n")
+    return r.split(separator: "\n", omittingEmptySubsequences: false).suffix(60).joined(separator: "\n")
 }
 func deliverITerm(_ text: String, to s: CSession) -> Delivery {
     var perm = automationPermission("com.googlecode.iterm2", ask: false)
@@ -475,7 +493,7 @@ func bridgeCall(_ sock: String, _ req: [String: Any], timeout: Int = 2) -> [Stri
         let n = Darwin.read(fd, &buf, buf.count)
         if n <= 0 { break }
         got.append(contentsOf: buf[0..<n])
-        if got.contains(10) { break }
+        if got.contains(10) || got.count > 65_536 { break }
     }
     return try? JSONSerialization.jsonObject(with: got) as? [String: Any]
 }
@@ -510,21 +528,23 @@ func transcriptMidStep(_ id: String) -> Bool {
     return openToolUses(txt)
 }
 /// Matched as text, not line by line: one transcript line can be megabytes (a screenshot), and the tail may start inside it.
+/// Only tool calls after the last finished turn or typed prompt count: a resumed session can repeat old calls whose results
+/// sit earlier in the file, out of the part read.
 func openToolUses(_ txt: String) -> Bool {
-    func ids(_ pattern: String) -> [String] {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let ns = txt as NSString
-        return re.matches(in: txt, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+    let ns = txt as NSString, all = NSRange(location: 0, length: ns.length)
+    func matches(_ pattern: String) -> [NSTextCheckingResult] {
+        (try? NSRegularExpression(pattern: pattern))?.matches(in: txt, range: all) ?? []
     }
-    let used = ids(#""type"\s*:\s*"tool_use"\s*,\s*"id"\s*:\s*"([^"]+)""#)
-    let answered = Set(ids(#""tool_use_id"\s*:\s*"([^"]+)""#))
-    return used.contains { !answered.contains($0) }
+    let boundary = (matches(#""stop_reason"\s*:\s*"(end_turn|refusal|stop_sequence|max_tokens)""#)
+                  + matches(#""role"\s*:\s*"user"\s*,\s*"content"\s*:\s*("|\[\s*\{\s*"type"\s*:\s*"text")"#))
+        .map { $0.range.location }.max() ?? -1
+    let answered = Set(matches(#""tool_use_id"\s*:\s*"([^"]+)""#).map { ns.substring(with: $0.range(at: 1)) })
+    return matches(#""type"\s*:\s*"tool_use"\s*,\s*"id"\s*:\s*"([^"]+)""#)
+        .contains { $0.range.location > boundary && !answered.contains(ns.substring(with: $0.range(at: 1))) }
 }
-/// The start of the words, as far as it is plain letters, digits and spaces: what to look for in the transcript.
+/// The start of the words as the transcript (JSON) stores them: quotes and backslashes escaped.
 func probe(_ text: String) -> String {
-    var out = ""
-    for ch in text { if ch.isLetter || ch.isNumber || ch == " " { out.append(ch) } else { break }; if out.count >= 30 { break } }
-    return out.count >= 6 ? out : String(text.prefix(12))
+    String(text.prefix(30)).replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 func sessionBusy(_ pid: Int32) -> Bool {
     guard let d = try? Data(contentsOf: claudeDir.appendingPathComponent("sessions/\(pid).json")),
@@ -1446,6 +1466,7 @@ final class Prefs: ObservableObject {
             if f.contains(.shift) { mods |= shiftKey; label += "⇧" }
             if f.contains(.command) { mods |= cmdKey; label += "⌘" }
             label += keyName(e)
+            if reservedShortcut(code: Int(e.keyCode), mods: mods) { self.hotkeyNote = "\(label) is a shortcut every app uses. Try one with ⌥ or ⌃."; return nil }
             self.stopRecording()
             if self.setHotKey(Int(e.keyCode), mods, label) { self.hotkey = label; self.hotkeyNote = "Saved." }
             else { self.hotkeyNote = "\(label) is already used by another app. Try a different one." }
@@ -1462,6 +1483,26 @@ final class Prefs: ObservableObject {
 }
 
 /// How a key is written on a shortcut: letters in capitals, a few named keys spelled out.
+/// A shortcut VoiceKey can register: a real key code, only modifier bits, and a modifier unless it's an F key.
+func validHotKey(code: Int, mods: Int) -> Bool {
+    let allowed = cmdKey | optionKey | controlKey | shiftKey
+    let fKeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12,
+                 kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
+    guard (0...127).contains(code), mods >= 0, mods & ~allowed == 0 else { return false }
+    if code == kVK_Escape || reservedShortcut(code: code, mods: mods) { return false }
+    return mods & (cmdKey | optionKey | controlKey) != 0 || fKeys.contains(code)
+}
+/// Shortcuts every Mac app or macOS itself relies on: taking one would break it everywhere (copy, paste, quit, Spotlight, screenshots).
+func reservedShortcut(code: Int, mods: Int) -> Bool {
+    let cmdOnly = [kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z, kVK_ANSI_A, kVK_ANSI_S, kVK_ANSI_N,
+                   kVK_ANSI_T, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_F, kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_R, kVK_ANSI_Comma,
+                   kVK_Tab, kVK_Space, kVK_ANSI_Grave, kVK_Return, kVK_Delete]
+    if mods == cmdKey && cmdOnly.contains(code) { return true }
+    if mods == cmdKey | shiftKey && [kVK_ANSI_Z, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_Tab].contains(code) { return true }
+    if mods == controlKey && code == kVK_Space { return true }      // input source switching
+    if mods == cmdKey | optionKey && [kVK_Escape, kVK_Space].contains(code) { return true }     // Force Quit, Finder search
+    return false
+}
 func keyName(_ e: NSEvent) -> String {
     switch Int(e.keyCode) {
     case kVK_Space: return "Space"
@@ -2071,7 +2112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         }
         deliverAsync(text, to: t) { [weak self] result, ms in
             guard let self else { return }
-            vlog("deliver to \(t.name) -> \(result) in \(ms) ms: \(said(String(text.prefix(80))))")
+            vlog("deliver to \(t.name) -> \(result) in \(ms) ms: \(said(text))")
             func mark(_ st: Msg.State) { if let k = self.hud.chat.msgs.firstIndex(where: { $0.id == id }) { self.hud.chat.msgs[k].state = st } }
             switch result {
             case .sent:
@@ -2223,8 +2264,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSpee
         if !handlerInstalled { handlerInstalled = true; installHotKeyHandler() }
         if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil }
         let d = UserDefaults.standard
-        let code = d.object(forKey: "hotKeyCode") as? Int ?? kVK_ANSI_Z
-        let mods = d.object(forKey: "hotKeyMods") as? Int ?? optionKey
+        var code = d.object(forKey: "hotKeyCode") as? Int ?? kVK_ANSI_Z
+        var mods = d.object(forKey: "hotKeyMods") as? Int ?? optionKey
+        if !validHotKey(code: code, mods: mods) {      // a hand-edited or broken setting: fall back to ⌥Z
+            vlog("saved shortcut \(code)/\(mods) is not usable, using ⌥Z")
+            code = kVK_ANSI_Z; mods = optionKey
+            for k in ["hotKeyCode", "hotKeyMods", "hotKeyLabel"] { d.removeObject(forKey: k) }
+        }
         let id = EventHotKeyID(signature: OSType(0x564B_4559), id: 1)   // 'VKEY'
         let status = RegisterEventHotKey(UInt32(code), UInt32(mods), id, GetApplicationEventTarget(), 0, &hotKey)
         hotKeyOK = status == noErr
@@ -2299,6 +2345,45 @@ func selfTest() -> Int32 {
     check("sanitize only symbols", sanitize("!!! ///") == "")
     check("sanitize long", sanitize(String(repeating: "word ", count: 5000)).count <= 4000)
     check("sanitize keeps inner symbols", sanitize("what does a/b mean? it's 50% - right!") == "what does a/b mean? it's 50% - right!")
+    // asking: a past prompt that began with "1." is not a question
+    check("past numbered prompt is not asking", !tabIsAsking("❯ 1. fix the login page\n\n⏺ Done.\n\n❯ "))
+    check("real choice list is asking", tabIsAsking(" Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently"))
+    // probe matches the transcript's escaping
+    check("probe escapes quotes", probe(#"say "hi" to C:\temp"#) == #"say \"hi\" to C:\\temp"#)
+    let jsonLine = String(data: try! JSONSerialization.data(withJSONObject: ["content": #""Quoted" start, then more words"#]), encoding: .utf8)!
+    check("probe found in a JSON line", jsonLine.contains(probe(#""Quoted" start, then more words"#)))
+    check("probe of emoji and accents", #"{"content":"café 🎉 ok"}"#.contains(probe("café 🎉 ok")))
+    // broken session files never crash or pass
+    for (label, raw) in [("not json", "{oops"), ("empty", ""), ("pid as text", #"{"pid":"12","sessionId":"x"}"#), ("no id", #"{"pid":12}"#), ("array", "[1,2]"), ("huge pid", #"{"pid":99999999999,"sessionId":"x"}"#)] {
+        check("session file \(label) is ignored", parseSession(Data(raw.utf8), states: [12: PState(tty: "ttys001", stat: "S+", comm: "claude")]) == nil)
+    }
+    // sending to a session that is gone, or to a pid that isn't Claude
+    let ghost = CSession(pid: 999_999, id: "x", name: "ghost", cwd: "/", status: "idle", tty: "/dev/ttys099", foreground: true, stopped: false, updated: 0)
+    check("dead session is gone", deliver("hello", to: ghost) == .gone)
+    var me = ghost; me.pid = getpid()
+    check("non-Claude pid is gone", deliver("hello", to: me) == .gone)
+    check("claude is Claude", isClaude("claude") && isClaude("/Users/x/.local/bin/claude") && isClaude("node"))
+    check("padded ps name is Claude", isClaude("   claude"))
+    check("live sessions are found", processStates([getpid()])[getpid()]?.comm.first?.isWhitespace == false)
+    check("versioned claude is Claude", isClaude("/Users/x/.local/share/claude/versions/2.1.40"))
+    check("desktop app helper is not Claude", !isClaude("/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"))
+    check("path with claude in a folder is not Claude", !isClaude("/private/tmp/claude-501/VoiceKey"))
+    // bridge: nothing listening
+    check("bridge with no socket answers nil", bridgeCall("/tmp/voicekey-no-such-\(getpid()).sock", ["op": "find"], timeout: 1) == nil)
+    check("hotkey ⌥Z valid", validHotKey(code: kVK_ANSI_Z, mods: optionKey))
+    check("hotkey F5 alone valid", validHotKey(code: kVK_F5, mods: 0))
+    check("hotkey plain letter refused", !validHotKey(code: kVK_ANSI_Z, mods: 0))
+    check("hotkey shift-only letter refused", !validHotKey(code: kVK_ANSI_Z, mods: shiftKey))
+    check("hotkey negative code refused", !validHotKey(code: -1, mods: optionKey))
+    check("hotkey huge code refused", !validHotKey(code: 70_000, mods: optionKey))
+    check("hotkey junk modifier bits refused", !validHotKey(code: kVK_ANSI_Z, mods: -5))
+    check("hotkey Esc refused", !validHotKey(code: kVK_Escape, mods: optionKey))
+    check("hotkey ⌘C refused", !validHotKey(code: kVK_ANSI_C, mods: cmdKey))
+    check("hotkey ⌘V refused", !validHotKey(code: kVK_ANSI_V, mods: cmdKey))
+    check("hotkey ⌘⇧4 refused", !validHotKey(code: kVK_ANSI_4, mods: cmdKey | shiftKey))
+    check("hotkey ⌘Space refused", !validHotKey(code: kVK_Space, mods: cmdKey))
+    check("hotkey ⌘K allowed", validHotKey(code: kVK_ANSI_K, mods: cmdKey))
+    check("hotkey ⌃⌥V allowed", validHotKey(code: kVK_ANSI_V, mods: controlKey | optionKey))
     check("sanitize keeps accents and emoji", sanitize("café 👍 naïve") == "café 👍 naïve")
     check("applescript quoting", appleScriptString("say \"hi\" \\ there") == "\"say \\\"hi\\\" \\\\ there\"")
     // sessions
@@ -2344,7 +2429,16 @@ func selfTest() -> Int32 {
     check("open tool use is mid-step", openToolUses(useLine))
     check("answered tool use is not mid-step", !openToolUses(useLine + "\n" + resLine))
     check("plain text is not mid-step", !openToolUses(#"{"message":{"content":[{"type":"text","text":"hi"}]}}"#))
-    check("probe stops at punctuation", probe("Can you check why, please") == "Can you check why")
+    let replay = #"{"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9"}]}}"# + "\n"
+        + #"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"t9"}],"stop_reason":"tool_use"}}"# + "\n"
+        + #"{"message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}"#
+    check("replayed old tool call after a finished turn is not mid-step", !openToolUses(replay))
+    let replay2 = #"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"t8"}]}}"# + "\n" + #"{"message":{"role":"user","content":"next question"}}"#
+    check("open call before a typed prompt is not mid-step", !openToolUses(replay2))
+    let liveCall = #"{"message":{"role":"user","content":"do it"}}"# + "\n" + #"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"t7"}],"stop_reason":"tool_use"}}"#
+    check("open call after the prompt is mid-step", openToolUses(liveCall))
+    let par = liveCall + "\n" + #"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"t6"}]}}"# + "\n" + #"{"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t7"}]}}"#
+    check("one of two parallel calls still open is mid-step", openToolUses(par))
     check("probe short falls back", probe("Hi, there") == "Hi, there")
     check("deliver refuses a dead pid", deliver("x", to: CSession(pid: 999_999, id: "x", name: "x", cwd: "", status: "idle", tty: "/dev/ttys999", foreground: true, stopped: false, updated: 0)) == .gone)
     // a tab that is asking a question must not be typed into
@@ -2356,6 +2450,11 @@ func selfTest() -> Int32 {
     check("pending: text left in the box", inputStillPending("⏺ ok\n────\n❯ Hello What are you talking about? Hello.\n────\n  ⏵⏵ auto mode on", "Hello What are you talking about? Hello. more"))
     check("pending: submitted echo is not pending", !inputStillPending("❯ Hello What are you talking about?\n⏺ Hi there\n────\n❯ \n────\n  ⏵⏵ auto mode on", "Hello What are you talking about?"))
     check("pending: empty prompt", !inputStillPending("────\n❯ \n────", "anything"))
+    check("pending: long paste placeholder", inputStillPending("⏺ two\n────\n❯ [Pasted text #2]item79 fine. item80 fine.\n  just the word done.\n────\n  paste again to expand", "Paste check two. item1 fine. … Reply with just the word done."))
+    let tall = "  word31 is here. word32 is\n  here. Reply with just the word plum.\n────\n  ⏵⏵ auto mode on"
+    check("pending: box taller than what was read", inputStillPending(tall, "Long message test. word1 … word32 is here. Reply with just the word plum."))
+    check("pending: past long message, empty box", !inputStillPending("  here. Reply with just the word plum.\n⏺ plum\n────\n❯ \n────\n  ⏵⏵ auto mode on", "Long … Reply with just the word plum."))
+    check("pending: someone else's draft is not ours", !inputStillPending("────\n❯ my own draft\n────", "Different words entirely here"))
     // transcript lines
     check("assistant text", parseTranscriptLine("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"Hello\"},{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}") == [.claude("Hello"), .tool("Bash")])
     check("user string", parseTranscriptLine("{\"type\":\"user\",\"message\":{\"content\":\"hey\"}}") == [.me("hey")])
@@ -2417,7 +2516,13 @@ func transcribeFile(_ path: String) -> Int32 {
 
 let args = CommandLine.arguments
 if args.contains("--selftest") { exit(selfTest()) }
+if args.contains("--sessions") { for x in scanSessions() { print(x.pid, x.name, x.state, x.host.name) }; print("count", scanSessions().count); exit(0) }
 if let i = args.firstIndex(of: "--midstep"), i + 1 < args.count { print(transcriptMidStep(args[i + 1])); exit(0) }
+if let i = args.firstIndex(of: "--bridge-at"), i + 2 < args.count {      // error tests: one socket path
+    let req = (try? JSONSerialization.jsonObject(with: Data(args[i + 2].utf8)) as? [String: Any]) ?? [:]
+    let t0 = Date(); let r = bridgeCall(args[i + 1], req, timeout: 1)
+    print(r.map { String(describing: $0) } ?? "no answer", String(format: "%.1fs", Date().timeIntervalSince(t0))); exit(0)
+}
 if let i = args.firstIndex(of: "--bridge"), i + 1 < args.count {      // talk to a running VoiceKey Bridge: --bridge '{"op":"find","pids":[123]}'
     let req = (try? JSONSerialization.jsonObject(with: Data(args[i + 1].utf8)) as? [String: Any]) ?? [:]
     for sk in bridgeSockets() { print(sk, bridgeCall(sk, req).map { String(describing: $0) } ?? "no answer") }
