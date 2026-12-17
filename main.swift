@@ -389,32 +389,44 @@ func deliverITerm(_ text: String, to s: CSession) -> Delivery {
     return .sent
 }
 
-/// Ghostty (1.3 and later) can be sent text and keys, but it does not say which tty a terminal has or what it shows.
-/// The terminal is found by its folder (and its title when several share a folder).
+/// Ghostty (1.3 and later) can be sent text and keys. 1.4 also reports each terminal's tty, which finds the exact tab;
+/// before that the terminal is found by its folder (and its title when several share a folder). It can't show what's on screen.
+func ghosttyRows() -> ([[String]], Int) {
+    func list(_ withTTY: Bool) -> (String?, Int) {
+        runAppleScript("""
+        with timeout of 5 seconds
+          tell application id "com.mitchellh.ghostty"
+            set out to ""
+            repeat with w in windows
+              repeat with tb in tabs of w
+                repeat with t in terminals of tb
+                  set out to out & (id of t as text) & (character id 9) & \(withTTY ? "(tty of t as text)" : "\"\"") & (character id 9) & (working directory of t as text) & (character id 9) & (name of t as text) & (character id 10)
+                end repeat
+              end repeat
+            end repeat
+            return out
+          end tell
+        end timeout
+        """)
+    }
+    var (r, code) = list(true)
+    if code == -1728 || code == -1708 || code == -2753 { (r, code) = list(false) }      // no tty property before Ghostty 1.4
+    let rows = (r ?? "").split(separator: "\n").map { $0.components(separatedBy: "\t") }.filter { $0.count >= 4 }
+    return (rows, code)
+}
 func deliverGhostty(_ text: String, to s: CSession) -> Delivery {
     var perm = automationPermission("com.mitchellh.ghostty", ask: false)
     if perm == -1744 { perm = automationPermission("com.mitchellh.ghostty", ask: true) }      // first time: macOS asks
     if perm == -1743 { return .notAllowed }
     if transcriptMidStep(s.id) { return .midStep }
-    let list = """
-    with timeout of 5 seconds
-      tell application id "com.mitchellh.ghostty"
-        set out to ""
-        repeat with t in terminals
-          set out to out & (id of t as text) & tab & (working directory of t as text) & tab & (name of t as text) & linefeed
-        end repeat
-        return out
-      end tell
-    end timeout
-    """
-    let (r, code) = runAppleScript(list)
+    let (rows, code) = ghosttyRows()
     if code != 0 { return scriptFailure(code, "Ghostty") }
-    let rows = (r ?? "").split(separator: "\n").map { $0.components(separatedBy: "\t") }.filter { $0.count >= 3 }
-    guard let tid = pickGhosttyTerminal(rows, cwd: s.cwd, name: s.name) else {
+    vlog("Ghostty terminals: \(rows.count)")
+    guard let tid = pickGhosttyTerminal(rows, tty: s.tty, cwd: s.cwd, name: s.name) else {
         let want = (s.cwd as NSString).standardizingPath
-        return rows.contains { ($0[1] as NSString).standardizingPath == want } ? .ambiguous : .noTab
+        return rows.contains { ($0[2] as NSString).standardizingPath == want } ? .ambiguous : .noTab
     }
-    let ref = Int(tid) != nil ? "(first terminal whose id is \(tid))" : "(first terminal whose id is \(appleScriptString(tid)))"
+    let ref = "(first terminal whose id is \(appleScriptString(tid)))"
     func tell(_ cmd: String) -> Int { runAppleScript("with timeout of 5 seconds\ntell application id \"com.mitchellh.ghostty\" to \(cmd) to \(ref)\nend timeout").1 }
     let c = tell("input text \(appleScriptString(text))")
     if c != 0 { return scriptFailure(c, "Ghostty") }
@@ -423,11 +435,15 @@ func deliverGhostty(_ text: String, to s: CSession) -> Delivery {
     confirmSent(s, text) { _ = tell("send key \"enter\"") }
     return .sent
 }
-/// The one terminal row (id, folder, title) that holds this session, or nil when none or several do.
-func pickGhosttyTerminal(_ rows: [[String]], cwd: String, name: String) -> String? {
+/// Rows are (id, tty, folder, title). The tty decides when Ghostty gives one; otherwise one terminal in the folder,
+/// or the one whose title has the session name. Nil when none or several fit.
+func pickGhosttyTerminal(_ rows: [[String]], tty: String, cwd: String, name: String) -> String? {
+    let rows = rows.filter { $0.count >= 4 }
+    if !tty.isEmpty, let r = rows.first(where: { $0[1] == tty || "/dev/" + $0[1] == tty }) { return r[0] }
+    if rows.contains(where: { !$0[1].isEmpty }) { return nil }      // ttys are known and none is this session's
     let want = (cwd as NSString).standardizingPath
-    var hits = rows.filter { $0.count >= 3 && ($0[1] as NSString).standardizingPath == want }
-    if hits.count > 1 { let named = hits.filter { !name.isEmpty && $0[2].localizedCaseInsensitiveContains(name) }; if named.count == 1 { hits = named } }
+    var hits = rows.filter { ($0[2] as NSString).standardizingPath == want }
+    if hits.count > 1 { let named = hits.filter { !name.isEmpty && $0[3].localizedCaseInsensitiveContains(name) }; if named.count == 1 { hits = named } }
     return hits.count == 1 ? hits[0][0] : nil
 }
 
@@ -2314,11 +2330,14 @@ func selfTest() -> Int32 {
     check("unsupported host not deliverable", parseSession(js(10), states: states, tree: [10: (9, "zsh"), 9: (1, "/Applications/Warp.app/Contents/MacOS/stable")])?.deliverable == false)
     check("shell pid recorded", parseSession(js(10), states: states, tree: [10: (9, "zsh"), 9: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty")])?.shellPid == 9)
     // Ghostty: one terminal per folder, or the one whose title has the session name
-    let rows = [["1", "/x/proj", "zsh"], ["2", "/x/other", "zsh"], ["3", "/x/two", "✳ Fix login"], ["4", "/x/two", "zsh"], ["5", "/x/three", "a"], ["6", "/x/three/", "b"]]
-    check("ghostty single folder match", pickGhosttyTerminal(rows, cwd: "/x/proj", name: "N") == "1")
-    check("ghostty title breaks a tie", pickGhosttyTerminal(rows, cwd: "/x/two", name: "Fix login") == "3")
-    check("ghostty unresolved tie refuses", pickGhosttyTerminal(rows, cwd: "/x/three", name: "Q") == nil)
-    check("ghostty no match", pickGhosttyTerminal(rows, cwd: "/nope", name: "N") == nil)
+    let rows = [["1", "", "/x/proj", "zsh"], ["2", "", "/x/other", "zsh"], ["3", "", "/x/two", "✳ Fix login"], ["4", "", "/x/two", "zsh"], ["5", "", "/x/three", "a"], ["6", "", "/x/three/", "b"]]
+    check("ghostty single folder match", pickGhosttyTerminal(rows, tty: "/dev/ttys009", cwd: "/x/proj", name: "N") == "1")
+    check("ghostty title breaks a tie", pickGhosttyTerminal(rows, tty: "", cwd: "/x/two", name: "Fix login") == "3")
+    check("ghostty unresolved tie refuses", pickGhosttyTerminal(rows, tty: "", cwd: "/x/three", name: "Q") == nil)
+    check("ghostty no match", pickGhosttyTerminal(rows, tty: "", cwd: "/nope", name: "N") == nil)
+    let trows = [["A", "/dev/ttys004", "/x/two", "zsh"], ["B", "/dev/ttys007", "/x/two", "zsh"]]
+    check("ghostty tty picks the exact tab", pickGhosttyTerminal(trows, tty: "/dev/ttys007", cwd: "/x/two", name: "") == "B")
+    check("ghostty known ttys but none match refuses", pickGhosttyTerminal(trows, tty: "/dev/ttys001", cwd: "/x/two", name: "") == nil)
     // mid-step: a tool_use without its result
     let useLine = #"{"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}"#
     let resLine = #"{"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#
